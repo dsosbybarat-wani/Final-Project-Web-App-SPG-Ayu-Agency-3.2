@@ -2373,6 +2373,93 @@ def render_today_schedule_editor(
         )
 
 
+
+def _safe_upload_assignments(frame, details):
+    """Build snapshot from the uploaded matrix plus its explicit details."""
+    return schedule_assignments_snapshot(frame, details)
+
+
+def _safe_upload_prepare(existing_frame, existing_details, upload_frame, city_col,
+                         district_col, date_cols, uploaded_vehicles, extra_payload,
+                         cutoff):
+    """Pure preview/merge planner. Does not mutate stored files."""
+    before = schedule_assignments_snapshot(existing_frame, existing_details)
+    flat = isinstance(extra_payload, dict) and extra_payload.get("format") == "flat_personnel"
+    if flat:
+        candidate_details = {k: dict(v) for k, v in extra_payload.get("details", {}).items()}
+    else:
+        candidate_details = {}
+        for _, row in upload_frame.iterrows():
+            city = clean_str_cell(row.get(city_col))
+            district = clean_str_cell(row.get(district_col))
+            for col in date_cols:
+                team = clean_str_cell(row.get(col))
+                if not is_active(team):
+                    continue
+                day = parse_schedule_date(col)
+                key = assignment_key(day, city, district)
+                old = existing_details.get(key, {})
+                # Matrix only specifies team/optional vehicle. Retain existing personnel
+                # if the team is unchanged; never erase personnel silently.
+                retained = dict(old) if isinstance(old, dict) and str(old.get("team", "")).casefold() == team.casefold() else {}
+                retained.update({"tanggal": day.isoformat(), "kota": city,
+                                 "kecamatan": district, "team": team})
+                if key in uploaded_vehicles:
+                    retained["vehicle"] = uploaded_vehicles[key]
+                retained.setdefault("spg_1", "")
+                retained.setdefault("spg_2", "")
+                retained.setdefault("supervisi", "")
+                retained.setdefault("vehicle", "")
+                retained.setdefault("brands", list(brands_for_team(team)))
+                candidate_details[key] = retained
+    incoming = _safe_upload_assignments(upload_frame, candidate_details)
+    cutoff = parse_schedule_date(cutoff)
+    if cutoff is None:
+        raise ValueError("Tanggal batas upload tidak valid")
+    eligible = {k: v for k, v in incoming.items()
+                if parse_schedule_date(v.get("tanggal")) >= cutoff}
+    additions = sorted(set(eligible) - set(before))
+    changes = sorted(k for k in set(eligible) & set(before)
+                     if _schedule_assignment_signature(eligible[k]) != _schedule_assignment_signature(before[k]))
+    locked = sorted(set(incoming) - set(eligible))
+    return before, eligible, candidate_details, additions, changes, locked
+
+
+def _safe_upload_merge(existing_frame, existing_details, eligible, additions, changes,
+                       overwrite, cutoff):
+    """Apply selected keys to copies only; never delete unspecified old assignments."""
+    cutoff = parse_schedule_date(cutoff)
+    merged = existing_frame.copy(deep=True)
+    details = {k: dict(v) if isinstance(v, dict) else v for k, v in existing_details.items()}
+    city_col, district_col = find_meta_columns(merged)
+    selected = additions + (changes if overwrite else [])
+    for key in selected:
+        item = eligible[key]
+        day = parse_schedule_date(item["tanggal"])
+        if day is None or day < cutoff:
+            raise ValueError("Jadwal sebelum tanggal upload tidak boleh diubah")
+        col = next((c for c in merged.columns if c not in {city_col, district_col}
+                    and parse_schedule_date(c) == day), None)
+        if col is None:
+            col = date_column(day)
+            merged[col] = "-"
+        city, district = item["kota"], item["kecamatan"]
+        matches = merged.index[
+            merged[city_col].astype(str).str.strip().str.casefold().eq(city.strip().casefold()) &
+            merged[district_col].astype(str).str.strip().str.casefold().eq(district.strip().casefold())]
+        if len(matches):
+            ix = matches[0]
+        else:
+            row = {c: "-" for c in merged.columns}
+            row[city_col], row[district_col] = city, district
+            merged = pd.concat([merged, pd.DataFrame([row])], ignore_index=True)
+            ix = merged.index[-1]
+        if key in additions and is_active(merged.at[ix, col]):
+            raise ValueError("Konflik jadwal: lokasi sudah terisi")
+        merged.at[ix, col] = item["team"]
+        details[key] = dict(item)
+    return merged, details
+
 def render_schedule_entry():
     schedule = load_schedule()
     city_col, district_col = find_meta_columns(schedule)
@@ -2769,85 +2856,80 @@ def render_schedule_entry():
                     width="stretch",
                     hide_index=True,
                 )
-                st.warning("Tindakan ini mengganti seluruh jadwal aktif dengan isi file di atas.")
+                batas_tanggal = _today_wib()
+                st.info(f"Jadwal sebelum {batas_tanggal:%d-%m-%Y} terkunci. "
+                        "Jadwal hari ini dan setelahnya dapat ditimpa setelah konfirmasi.")
+                before, eligible, candidate_details, additions, changes, locked = _safe_upload_prepare(
+                    schedule, details, upload_frame, upload_city_col, upload_district_col,
+                    upload_date_cols, uploaded_vehicles, extra_payload, batas_tanggal)
+                st.caption(f"Perbandingan: {len(additions)} jadwal baru; {len(changes)} berbeda; "
+                           f"{len(eligible)-len(additions)-len(changes)} sama; "
+                           f"{len(locked)} jadwal historis terkunci.")
+                if locked:
+                    st.warning(f"{len(locked)} jadwal sebelum {batas_tanggal:%d-%m-%Y} dilewati.")
+                if changes:
+                    st.warning("Ada jadwal berbeda. Pilih mode timpa hanya setelah memeriksa perubahan.")
+                    st.dataframe(pd.DataFrame([
+                        {"Tanggal": eligible[k]["tanggal"], "Kota": eligible[k]["kota"],
+                         "Kecamatan": eligible[k]["kecamatan"],
+                         "Sebelum": _assignment_summary(before[k]),
+                         "Dari Excel": _assignment_summary(eligible[k])}
+                        for k in changes]), hide_index=True, width="stretch")
+                mode = st.radio("Pilihan upload jadwal", [
+                    "Tambahkan jadwal yang belum ada (aman)",
+                    "Tambahkan dan timpa jadwal berbeda mulai hari upload"],
+                    index=0, key="schedule_upload_safe_mode")
+                overwrite = mode.startswith("Tambahkan dan timpa")
+                approved = st.checkbox(
+                    f"Saya yakin akan menimpa {len(changes)} jadwal mulai {batas_tanggal:%d-%m-%Y}",
+                    value=False, key="schedule_upload_safe_approve") if overwrite and changes else False
+                count_changes = len(changes) if overwrite and approved else 0
+                st.caption(f"Akan disimpan: {len(additions)} tambahan dan {count_changes} perubahan. "
+                           "Jadwal yang tidak tercantum dalam Excel tetap dipertahankan.")
                 uploaded_team_names = schedule_team_names(upload_frame, upload_date_cols)
-                if len(uploaded_team_names) > 20:
-                    st.error("File jadwal berisi lebih dari 20 team; jumlah maksimum yang didukung adalah 20.")
-                elif not uploaded_team_names:
-                    st.error("File jadwal harus berisi minimal satu nama team aktif.")
-                if st.button(
-                    "Ganti Jadwal Aktif dengan File Excel Ini",
-                    type="primary",
-                    key="confirm_schedule_excel_upload",
-                ) and 0 < len(uploaded_team_names) <= 20:
-                    if isinstance(extra_payload, dict) and extra_payload.get("format") == "flat_personnel":
-                        updated_details = extra_payload.get("details", {})
-                        uploaded_spg_list = extra_payload.get("spgs", [])
-                    else:
-                        uploaded_spg_list = []
-                        updated_details = retain_matching_schedule_details(
-                            load_details(),
-                            upload_frame,
-                            upload_city_col,
-                            upload_district_col,
-                            upload_date_cols,
+                valid_teams = 0 < len(uploaded_team_names) <= 20
+                if not valid_teams:
+                    st.error("File harus memiliki 1 sampai 20 nama team.")
+                if st.button("Simpan Jadwal Sesuai Pilihan", type="primary",
+                             key="confirm_schedule_excel_upload",
+                             disabled=(not valid_teams or (not additions and not count_changes)
+                                       or (overwrite and bool(changes) and not approved))):
+                    # Never trust a stale preview: reload immediately before committing.
+                    latest_frame, latest_details = load_schedule(), load_details()
+                    if schedule_assignments_snapshot(latest_frame, latest_details) != before:
+                        st.error("Jadwal berubah sejak pratinjau. Muat ulang sebelum menyimpan.")
+                        st.stop()
+                    if _today_wib() != batas_tanggal:
+                        st.error("Tanggal upload telah berubah. Muat ulang untuk validasi ulang.")
+                        st.stop()
+                    merged, merged_details = _safe_upload_merge(
+                        latest_frame, latest_details, eligible, additions, changes,
+                        overwrite and approved, batas_tanggal)
+                    if save_schedule_with_details(merged, merged_details):
+                        _record_schedule_audit_safely(
+                            before, schedule_assignments_snapshot(merged, merged_details))
+                        # Synchronize only names/vehicles actually saved, never historical uploads.
+                        selected = additions + (changes if overwrite and approved else [])
+                        selected_vehicles = {k: uploaded_vehicles[k] for k in selected if k in uploaded_vehicles}
+                        selected_spgs = [name for k in selected for name in
+                                         (eligible[k].get("spg_1"), eligible[k].get("spg_2")) if name]
+                        selected_teams = list(dict.fromkeys(eligible[k]["team"] for k in selected))
+                        sync_ok, sync_info = sync_masters_from_schedule_upload(
+                            uploaded_team_names=selected_teams,
+                            uploaded_vehicles=selected_vehicles,
+                            uploaded_spgs=selected_spgs,
+                            team_names_file=TEAM_NAMES_FILE,
+                            team_brands_file=TEAM_BRANDS_FILE,
+                            vehicles_file=VEHICLES_FILE,
+                            brands_file=BRANDS_FILE,
+                            spg_file=MASTER_SPG_FILE,
                         )
-                        if uploaded_vehicles:
-                            for _, row in upload_frame.iterrows():
-                                city = str(row.get(upload_city_col, "")).strip()
-                                district = str(row.get(upload_district_col, "")).strip()
-                                if not city or not district:
-                                    continue
-                                for date_col in upload_date_cols:
-                                    team = row.get(date_col)
-                                    if not is_active(team):
-                                        continue
-                                    work_date = parse_schedule_date(date_col)
-                                    key = assignment_key(work_date, city, district)
-                                    if key not in uploaded_vehicles:
-                                        continue
-                                    saved = updated_details.get(key, {})
-                                    saved = saved.copy() if isinstance(saved, dict) else {}
-                                    saved["team"] = str(team).strip()
-                                    saved["vehicle"] = uploaded_vehicles[key]
-                                    if not saved.get("brands"):
-                                        saved["brands"] = brands_for_team(saved["team"])
-                                    updated_details[key] = saved
-
-                    if save_schedule(upload_frame):
-                        if save_details(updated_details):
-                            _record_schedule_audit_safely(
-                                audit_before,
-                                schedule_assignments_snapshot(upload_frame, updated_details),
-                            )
-                            sync_ok, sync_info = sync_masters_from_schedule_upload(
-                                uploaded_team_names=uploaded_team_names,
-                                uploaded_vehicles=uploaded_vehicles,
-                                uploaded_spgs=uploaded_spg_list,
-                                team_names_file=TEAM_NAMES_FILE,
-                                team_brands_file=TEAM_BRANDS_FILE,
-                                vehicles_file=VEHICLES_FILE,
-                                brands_file=BRANDS_FILE,
-                                spg_file=MASTER_SPG_FILE,
-                            )
-                            if sync_ok:
-                                added_plats = sync_info.get("added_vehicles", [])
-                                added_spgs = sync_info.get("added_spgs", [])
-                                extra_msgs = []
-                                if added_plats:
-                                    extra_msgs.append(f"{len(added_plats)} plat kendaraan baru")
-                                if added_spgs:
-                                    extra_msgs.append(f"{len(added_spgs)} nama SPG baru")
-                                extra_str = f" serta {', '.join(extra_msgs)} ditambahkan" if extra_msgs else ""
-                                st.success(
-                                    f"Jadwal berhasil diperbarui. {len(uploaded_team_names)} nama team "
-                                    f"disinkronkan; alokasi brand mengikuti Master Data atau rules default{extra_str}."
-                                )
-                                st.rerun()
-                            st.error(
-                                f"Jadwal berhasil diperbarui, tetapi sinkronisasi master gagal: {sync_info.get('error', '')}"
-                            )
+                        if not sync_ok:
+                            st.warning("Jadwal Excel dan JSON tersimpan, tetapi sinkronisasi master gagal: "
+                                       + str(sync_info.get("error", "")))
                         else:
-                            st.error(
-                                "Jadwal berhasil diperbarui, tetapi sinkronisasi detail jadwal gagal."
-                            )
+                            st.success(f"Berhasil: {len(additions)} tambahan, {count_changes} perubahan. "
+                                       "Jadwal historis dipertahankan.")
+                            st.rerun()
+                    else:
+                        st.error("Penyimpanan Excel/JSON gagal. Data asli dipulihkan bila memungkinkan.")
