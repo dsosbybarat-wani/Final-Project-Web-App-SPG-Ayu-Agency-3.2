@@ -13612,13 +13612,19 @@ def _render_admin_budget_evaluation():
         month=selected_month,
         team=selected_team,
     )
-    spg_cost_ratio = build_spg_cost_ratio_report(
-        sales,
-        fee_spg_per_day=fees["fee_spg_per_hari"],
-        year=selected_year,
-        month=selected_month,
-        team=selected_team,
-    )
+    try:
+        spg_cost_ratio = build_spg_cost_ratio_report(
+            sales,
+            fee_spg_per_day=fees["fee_spg_per_hari"],
+            year=selected_year,
+            month=selected_month,
+            team=selected_team,
+        )
+        spg_fee_warning = None
+    except ValueError as exc:
+        # Data tidak valid tetap perlu diverifikasi; jangan isi tarif master.
+        spg_cost_ratio = pd.DataFrame(columns=SPG_COST_RATIO_COLUMNS)
+        spg_fee_warning = str(exc)
     total_cost = (int(filtered["Total_Biaya"].sum()) if not filtered.empty and filtered["Total_Biaya"].notna().all() else None)
     total_spg_days = int(filtered["SPG_Hari"].sum()) if not filtered.empty else 0
     tabs = st.tabs(list(BUDGET_EVALUATION_TABS))
@@ -13681,9 +13687,11 @@ def _render_admin_budget_evaluation():
                 hide_index=True,
             )
     with tabs[2]:
+        if spg_fee_warning:
+            st.warning("Cost Ratio per SPG belum dapat dihitung: " + spg_fee_warning)
         st.caption(
-            "Cost Ratio = fee SPG per hari × hari aktif ÷ omzet SPG "
-            "(jumlah bungkus × harga Master Harga). Peringkat 1 adalah rasio "
+            "Cost Ratio = jumlah snapshot Fee SPG harian ÷ omzet historis SPG. "
+            "Peringkat 1 adalah rasio "
             "terendah dan paling efisien; fee supervisi dan management fee "
             "tidak termasuk. SPG tanpa omzet ditampilkan tanpa peringkat."
         )
