@@ -1228,11 +1228,25 @@ def load_warkop_titik(path: str = WARKOP_GEOJSON_FILE, mtime: int = 0) -> pd.Dat
         return pd.DataFrame(columns=empty_cols)
 
     df.columns = [str(c).strip() for c in df.columns]
+    if "Sektor" not in df.columns:
+        sector_column = next(
+            (
+                column
+                for column in df.columns
+                if str(column).strip().casefold()
+                in {"kecamatan", "kecamatan/sektor", "wilayah"}
+            ),
+            None,
+        )
+        if sector_column is not None:
+            df = df.rename(columns={sector_column: "Sektor"})
     rename_map = {
         "Nama LKK (Rapih)": "Nama",
         "Nama LKK": "Nama",
+        "Nama Warkop / LKK": "Nama",
         "Alamat LKK (Rapih)": "Alamat",
         "Alamat LKK": "Alamat",
+        "Alamat Warkop / LKK": "Alamat",
         "SEKTOR": "Sektor",
         "Sektor": "Sektor",
         "ZONA": "Zona",

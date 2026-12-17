@@ -1,3 +1,5 @@
+import os
+import tempfile
 import unittest
 from types import SimpleNamespace
 
@@ -44,6 +46,25 @@ class AdminMapLayerTests(unittest.TestCase):
         visible = reportspg._filter_warkop_map_points(points, ["Cerme"])
 
         self.assertEqual(visible["Nama"].tolist(), ["Warkop A"])
+
+    def test_warkop_loader_accepts_kecamatan_master_header(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = os.path.join(temp_dir, "master.xlsx")
+            pd.DataFrame(
+                {
+                    "Kecamatan": ["Dukuh Pakis"],
+                    "Nama Warkop / LKK": ["Warkop A"],
+                    "Alamat Warkop / LKK": ["Jl. Contoh"],
+                    "Latitude": [-7.29],
+                    "Longitude": [112.69],
+                }
+            ).to_excel(path, index=False)
+
+            points = reportspg.load_warkop_titik(path, os.path.getmtime(path))
+            visible = reportspg._filter_warkop_map_points(points, ["Dukuh Pakis"])
+
+        self.assertEqual(visible["Nama"].tolist(), ["Warkop A"])
+        self.assertEqual(visible["Sektor"].tolist(), ["Dukuh Pakis"])
 
     def test_no_scheduled_sectors_means_no_warkop_points(self):
         points = pd.DataFrame(
