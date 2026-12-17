@@ -1622,8 +1622,8 @@ def post_google_sheet(payload):
         )
         if payload.get("action") == "backup" and response.status_code == 200:
             raise GoogleSheetBackupUnverifiedError(
-                "Backup mungkin sudah tersimpan, tetapi respons tidak dapat diverifikasi. "
-                "Periksa isi sheet sebelum mencoba lagi. " + message
+                "Backup mungkin sudah tersimpan, tetapi respons Google tidak dapat "
+                "diverifikasi (HTTP 200). Periksa isi sheet sebelum mencoba lagi."
             ) from exc
         raise RuntimeError(message) from exc
     if not isinstance(result, dict):

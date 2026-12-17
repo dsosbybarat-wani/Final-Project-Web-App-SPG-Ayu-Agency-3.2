@@ -144,7 +144,9 @@ class GoogleSheetBackupTests(unittest.TestCase):
             })
 
         self.assertIn("Backup mungkin sudah tersimpan", str(error.exception))
-        self.assertIn("Jangan ulangi backup", str(error.exception))
+        self.assertIn("HTTP 200", str(error.exception))
+        self.assertIn("Periksa isi sheet sebelum mencoba lagi", str(error.exception))
+        self.assertNotIn("bukan JSON", str(error.exception))
 
     def test_backup_preview_includes_masters_and_preserves_missing_sheet_data(self):
         snapshot = {
