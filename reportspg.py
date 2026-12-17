@@ -1713,7 +1713,15 @@ def get_latest_supabase_backup(timeout=(10, 120)):
         )
         response.raise_for_status()
     except requests.RequestException as exc:
-        raise RuntimeError("Tidak dapat mengambil backup terbaru dari Supabase.") from exc
+        code = getattr(getattr(exc, "response", None), "status_code", None)
+        hint = {
+            401: "SUPABASE_KEY ditolak (salah, sudah diganti, atau dinonaktifkan)",
+            403: "SUPABASE_KEY tidak punya izin; gunakan secret/service_role key",
+            404: "tabel app_backups belum ada, atau SUPABASE_URL salah",
+        }.get(code, type(exc).__name__)
+        raise RuntimeError(
+            f"Tidak dapat mengambil backup dari Supabase (HTTP {code or '-'}: {hint})."
+        ) from exc
 
     try:
         backups = response.json()
@@ -2172,7 +2180,7 @@ def auto_restore_from_supabase_on_startup() -> dict:
 
 def _auto_restore_from_supabase_impl() -> dict:
     try:
-        backup = get_latest_supabase_backup(timeout=(3, 10))
+        backup = get_latest_supabase_backup(timeout=(5, 60))
         snapshot = backup.get("data")
         if not isinstance(snapshot, dict) or snapshot.get("backup_version") != 1:
             return {"status": "skipped", "message": "Format backup Supabase tidak valid."}
@@ -11330,6 +11338,7 @@ def _run_app_body():
             "Pemulihan data otomatis dari Supabase gagal. Data yang hanya tersimpan "
             "di penyimpanan sementara Streamlit dapat hilang setelah restart. "
             "Periksa konfigurasi/koneksi Supabase dan jalankan restore dari menu Backup & Restore."
+            f"\n\nPenyebab: {restore_status.get('message') or 'tidak diketahui'}"
         )
 
 
