@@ -2,6 +2,7 @@ import json
 import os
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import reportspg
@@ -9,35 +10,99 @@ import reportspg
 
 class GoogleSheetBackupTests(unittest.TestCase):
     @patch("reportspg.st.cache_data.clear")
-    @patch("reportspg._read_json_safe", return_value=["Repo SPG", "Ayu", "Repo SPG"])
     @patch("reportspg.get_latest_supabase_backup")
     @patch("reportspg.restore_supabase_backup")
-    def test_startup_restore_merges_repo_spgs_with_supabase_names(
-        self, mock_restore, mock_latest_backup, _mock_repo_names, _mock_cache_clear
+    def test_startup_restore_uses_snapshot_master_without_merging_repo_names(
+        self, mock_restore, mock_latest_backup, _mock_cache_clear
     ):
         snapshot = {
             "backup_version": 1,
             "master_data": {"nama_spg": ["Ayu", "Supabase SPG"]},
         }
         mock_latest_backup.return_value = {"data": snapshot}
+        mock_restore.return_value = {
+            "mode": "full_replace",
+            "files_written": 1,
+            "safety_snapshot": "safety.json",
+        }
 
         with tempfile.TemporaryDirectory() as directory:
             flag_path = os.path.join(directory, "restored.flag")
-            with patch("reportspg.RESTORE_BOOT_FLAG_FILE", flag_path):
-                reportspg.auto_restore_from_supabase_on_startup.clear()
+            with patch("reportspg.RESTORE_BOOT_FLAG_FILE", flag_path), patch.dict(
+                os.environ, {reportspg._AUTO_RESTORE_ENV_KEY: ""}, clear=False
+            ):
                 result = reportspg.auto_restore_from_supabase_on_startup()
-                reportspg.auto_restore_from_supabase_on_startup.clear()
 
         self.assertEqual(result["status"], "restored")
         restored_snapshot = mock_restore.call_args.args[0]
         self.assertEqual(
             restored_snapshot["master_data"]["nama_spg"],
-            ["Ayu", "Supabase SPG", "Repo SPG"],
+            ["Ayu", "Supabase SPG"],
         )
         self.assertEqual(snapshot["master_data"]["nama_spg"], ["Ayu", "Supabase SPG"])
-        mock_restore.assert_called_once_with(
-            restored_snapshot,
-            include_warkop_data=False,
+        mock_restore.assert_called_once_with(restored_snapshot)
+
+    def test_snapshot_fingerprint_detects_changes_and_legacy_snapshot_still_loads(self):
+        snapshot = reportspg._seal_supabase_snapshot({
+            "backup_version": 1,
+            "datasets": {"rekap_laporan": [["Waktu"]]},
+            "master_data": {},
+        })
+
+        self.assertTrue(reportspg.validate_supabase_snapshot(snapshot))
+        snapshot["master_data"]["akses_user"] = {"admin": True}
+        with self.assertRaisesRegex(RuntimeError, "Fingerprint"):
+            reportspg.validate_supabase_snapshot(snapshot)
+        self.assertTrue(reportspg.validate_supabase_snapshot({
+            "backup_version": 1,
+            "datasets": {},
+            "master_data": {},
+        }))
+
+    def test_restore_modes_select_only_their_dataset_groups(self):
+        snapshot = {
+            "backup_version": 1,
+            "datasets": {
+                "rekap_laporan": [["Waktu"]],
+                "rekap_supervisi": [["Waktu"]],
+                "jadwal_spg": [["Tanggal"]],
+                "master_warkop": [["Warkop_LKK"]],
+            },
+            "master_data": {
+                "nama_spg": ["Snapshot SPG"],
+                "data_event": {"events": []},
+            },
+        }
+
+        master = reportspg._snapshot_for_restore_mode(snapshot, "master_replace")
+        data = reportspg._snapshot_for_restore_mode(snapshot, "data_replace")
+
+        self.assertEqual(set(master["datasets"]), {"jadwal_spg", "master_warkop"})
+        self.assertEqual(master["master_data"], {"nama_spg": ["Snapshot SPG"]})
+        self.assertEqual(set(data["datasets"]), {"rekap_laporan", "rekap_supervisi"})
+        self.assertEqual(data["master_data"], {"data_event": {"events": []}})
+
+    def test_merge_prefers_snapshot_for_same_event_id_without_dropping_local_events(self):
+        merged = reportspg._merge_snapshot_value(
+            {
+                "version": 1,
+                "events": [
+                    {"id": "local", "name": "Local"},
+                    {"id": "shared", "name": "Old"},
+                ],
+            },
+            {
+                "version": 1,
+                "events": [
+                    {"id": "shared", "name": "Updated"},
+                    {"id": "remote", "name": "Remote"},
+                ],
+            },
+        )
+
+        self.assertEqual(
+            {event["id"]: event["name"] for event in merged["events"]},
+            {"local": "Local", "shared": "Updated", "remote": "Remote"},
         )
 
     @patch("reportspg.get_google_sheet_backup_token", return_value="secret-token")
@@ -101,7 +166,7 @@ class GoogleSheetBackupTests(unittest.TestCase):
             })
 
     def test_backup_response_requires_every_dataset_and_master_tab(self):
-        self.assertEqual(len(reportspg.GOOGLE_SHEET_BACKUP_TABS), 20)
+        self.assertEqual(len(reportspg.GOOGLE_SHEET_BACKUP_TABS), 22)
         response = {
             "status": "success",
             "backup_version": 1,
@@ -153,9 +218,21 @@ class GoogleSheetBackupTests(unittest.TestCase):
     def test_backup_snapshot_uses_effective_spg_master_list(
         self, _mock_exists, _mock_json, _mock_spgs, _mock_supervisors
     ):
-        snapshot = reportspg.load_supabase_backup_data()
+        with patch(
+            "reportspg._read_geojson_snapshot_files",
+            return_value={"district.geojson": "{\"type\":\"FeatureCollection\"}"},
+        ):
+            snapshot = reportspg.load_supabase_backup_data()
 
         self.assertEqual(snapshot["master_data"]["nama_spg"], ["Ayu", "Siska"])
+        self.assertEqual(
+            set(snapshot["datasets"]),
+            {"rekap_laporan", "rekap_supervisi", "jadwal_spg", "master_warkop"},
+        )
+        self.assertEqual(snapshot["master_data"]["geojson_files"], {
+            "district.geojson": "{\"type\":\"FeatureCollection\"}"
+        })
+        self.assertTrue(reportspg.validate_supabase_snapshot(snapshot))
 
     @patch("reportspg.st.cache_data.clear")
     def test_restoring_backup_clears_cached_application_data(self, mock_clear):
@@ -195,6 +272,7 @@ class GoogleSheetBackupTests(unittest.TestCase):
                 "MASTER_HARGA_FILE": "harga.json",
                 "MASTER_PLAT_FILE": "plat.json",
                 "SCHEDULE_DETAIL_FILE": "jadwal_detail.json",
+                "RESTORE_SAFETY_SNAPSHOT_FILE": "safety/latest.json",
             }
             with patch.multiple(
                 reportspg,
@@ -202,10 +280,17 @@ class GoogleSheetBackupTests(unittest.TestCase):
                     name: os.path.join(directory, filename)
                     for name, filename in path_overrides.items()
                 },
+            ), patch(
+                "restore_crash_recovery.JOURNAL",
+                Path(directory) / "restore.json",
             ):
-                reportspg.restore_supabase_backup(snapshot)
+                result = reportspg.restore_supabase_backup(snapshot)
+                self.assertTrue(
+                    os.path.isfile(os.path.join(directory, "safety", "latest.json"))
+                )
 
         mock_clear.assert_called_once_with()
+        self.assertEqual(result["mode"], "full_replace")
 
     @patch("reportspg.persist_master_spg_names")
     @patch("reportspg.write_json_atomic")

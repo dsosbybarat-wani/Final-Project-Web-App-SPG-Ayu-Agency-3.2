@@ -1,6 +1,7 @@
 import base64
 import copy
 from difflib import SequenceMatcher
+import hashlib
 import hmac
 import json
 import math
@@ -127,6 +128,7 @@ MASTER_BUMO_FILE = "Master_BUMO.xlsx"
 EVENT_DATA_FILE = "data_event.json"
 BUMO_MANUAL_SENTINEL = "➕ Lainnya (Ketik Manual)"
 RESTORE_BOOT_FLAG_FILE = ".supabase_boot_restored.flag"
+RESTORE_SAFETY_SNAPSHOT_FILE = ".supabase_restore_safety/latest.json"
 
 WARKOP_GEOJSON_FILE = MASTER_LOKASI_FILE
 
@@ -1405,6 +1407,55 @@ def get_google_sheet_backup_token():
     return str(token or "").strip()
 
 
+def _snapshot_fingerprint(snapshot: dict) -> str:
+    payload = {
+        key: value for key, value in snapshot.items() if key != "snapshot_sha256"
+    }
+    encoded = json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=google_json_default,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def validate_supabase_snapshot(snapshot: dict) -> bool:
+    if not isinstance(snapshot, dict) or snapshot.get("backup_version") != 1:
+        raise RuntimeError("Versi backup Supabase tidak didukung.")
+    fingerprint = snapshot.get("snapshot_sha256")
+    if fingerprint is not None:
+        if not isinstance(fingerprint, str) or not hmac.compare_digest(
+            fingerprint, _snapshot_fingerprint(snapshot)
+        ):
+            raise RuntimeError(
+                "Fingerprint backup Supabase tidak cocok; snapshot rusak."
+            )
+    return True
+
+
+def _seal_supabase_snapshot(snapshot: dict) -> dict:
+    sealed = {key: value for key, value in snapshot.items() if key != "snapshot_sha256"}
+    sealed["snapshot_sha256"] = _snapshot_fingerprint(sealed)
+    return sealed
+
+
+def _read_geojson_snapshot_files() -> dict:
+    directory = "geojson_by_kecamatan"
+    if not os.path.isdir(directory):
+        return {}
+    files = {}
+    for filename in sorted(os.listdir(directory)):
+        if not filename.lower().endswith(".geojson"):
+            continue
+        path = os.path.join(directory, filename)
+        if os.path.isfile(path):
+            with open(path, "r", encoding="utf-8") as geojson_file:
+                files[filename] = geojson_file.read()
+    return files
+
+
 def load_supabase_backup_data(include_warkop_data: bool = True):
     datasets = {
         "rekap_laporan": df_to_sheet_rows(load_database()),
@@ -1465,6 +1516,7 @@ def load_supabase_backup_data(include_warkop_data: bool = True):
             "titik_lkk_aktif": _read_json_safe(LOCKED_LKK_POINT_FILE),
             "master_bumo": master_bumo,
             "geojson_index": _read_json_safe(GEOJSON_INDEX_FILE),
+            "geojson_files": _read_geojson_snapshot_files(),
             "data_event": _read_json_safe(EVENT_DATA_FILE),
         },
     }
@@ -1472,7 +1524,7 @@ def load_supabase_backup_data(include_warkop_data: bool = True):
         snapshot["master_data"]["status_warkop"] = _read_json_safe(
             WARKOP_VISIT_STATUS_FILE
         )
-    return snapshot
+    return _seal_supabase_snapshot(snapshot)
 
 
 def df_to_sheet_rows(df: pd.DataFrame):
@@ -1734,12 +1786,13 @@ def get_latest_supabase_backup(timeout=(10, 120)):
     backup = backups[0]
     if not isinstance(backup, dict) or not isinstance(backup.get("data"), dict):
         raise RuntimeError("Format backup terbaru dari Supabase tidak valid.")
+    validate_supabase_snapshot(backup["data"])
     return backup
 
 
 def post_supabase_backup(snapshot):
-    if not isinstance(snapshot, dict) or snapshot.get("backup_version") != 1:
-        raise RuntimeError("Format snapshot backup Supabase tidak valid.")
+    validate_supabase_snapshot(snapshot)
+    snapshot = _seal_supabase_snapshot(snapshot)
     supabase_url, supabase_key = get_supabase_config()
 
     response = requests.post(
@@ -1762,7 +1815,7 @@ _LAST_BACKUP_SIGNATURE_KEY = "AYU_LAST_BACKUP_SIGNATURE"
 
 def _backup_file_signature() -> str:
     """Sidik jari semua file yang ikut di-backup (untuk mendeteksi perubahan)."""
-    paths = (
+    paths = [
         DB_FILE, DB_SUPERVISI_KONTAK_FILE, JADWAL_SPG_FILE, SCHEDULE_DETAIL_FILE,
         SCHEDULE_AUDIT_FILE, MASTER_LOKASI_FILE, WARKOP_VISIT_STATUS_FILE,
         MASTER_BUMO_FILE, EVENT_DATA_FILE, MASTER_SPG_FILE, MASTER_SPG_PHOTOS_FILE,
@@ -1771,7 +1824,13 @@ def _backup_file_signature() -> str:
         MASTER_HARGA_FILE, MASTER_FEE_FILE, MASTER_MANAGEMENT_FEE_FILE,
         MASTER_PLAT_FILE, MASTER_AKSES_FILE, GEO_TAG_SETTINGS_FILE,
         STOK_SUPERVISI_FILE, LOCKED_LKK_POINT_FILE, GEOJSON_INDEX_FILE,
-    )
+    ]
+    if os.path.isdir("geojson_by_kecamatan"):
+        paths.extend(
+            os.path.join("geojson_by_kecamatan", filename)
+            for filename in os.listdir("geojson_by_kecamatan")
+            if filename.lower().endswith(".geojson")
+        )
     parts = []
     for path in paths:
         try:
@@ -1824,32 +1883,6 @@ def backup_if_files_changed() -> None:
 
 
 _schedule_entry.set_schedule_backup_callback(trigger_auto_supabase_backup)
-
-
-def _merge_startup_spg_names(snapshot: dict) -> dict:
-    master_data = snapshot.get("master_data")
-    repo_names = _read_json_safe(MASTER_SPG_FILE)
-    if not isinstance(master_data, dict) or not isinstance(repo_names, list):
-        return snapshot
-
-    backup_names = master_data.get("nama_spg")
-    if not isinstance(backup_names, list):
-        return snapshot
-
-    merged_names = []
-    seen_names = set()
-    for source in (backup_names, repo_names):
-        for value in source:
-            name = str(value or "").strip()
-            normalized = name.casefold()
-            if name and normalized not in seen_names:
-                seen_names.add(normalized)
-                merged_names.append(name)
-
-    return {
-        **snapshot,
-        "master_data": {**master_data, "nama_spg": merged_names},
-    }
 
 
 def validate_restore_csv_rows(rows, expected_columns, dataset_name):
@@ -1978,25 +2011,186 @@ def repair_swapped_schedule_dates(frame: pd.DataFrame, details) -> pd.DataFrame:
     return frame
 
 
-def restore_supabase_backup(snapshot, include_warkop_data: bool = True, skip_datasets=()):
+RESTORE_MODE_LABELS = {
+    "full_replace": "Full replace — semua data aplikasi",
+    "master_replace": "Master replace — master, konfigurasi, dan jadwal",
+    "data_replace": "Data replace — laporan, rekap, dan transaksi",
+    "merge": "Merge — gabungkan data lokal dan snapshot",
+}
+RESTORE_MASTER_KEYS = {
+    "nama_spg", "foto_spg", "spg_of_the_month", "nama_supervisi", "nama_team",
+    "team_brand", "brand_rokok", "target_brand", "harga_konsumen", "fee_master",
+    "management_fee_master", "plat_kendaraan", "jadwal_detail", "jadwal_audit",
+    "akses_user", "pengaturan_geotag", "master_bumo", "geojson_index",
+    "geojson_files",
+}
+RESTORE_DATA_KEYS = {
+    "data_event", "status_warkop", "stok_supervisi", "titik_lkk_aktif",
+}
+RESTORE_DATASETS = {"rekap_laporan", "rekap_supervisi"}
+RESTORE_MASTER_DATASETS = {"jadwal_spg", "master_warkop"}
+
+
+def _merge_snapshot_rows(local_rows, snapshot_rows, dataset_name):
+    if not isinstance(snapshot_rows, list) or not snapshot_rows:
+        return local_rows
+    if not isinstance(local_rows, list) or not local_rows:
+        return snapshot_rows
+    local_df = sheet_rows_to_df(local_rows)
+    snapshot_df = sheet_rows_to_df(snapshot_rows)
+    columns = list(dict.fromkeys([*local_df.columns, *snapshot_df.columns]))
+    local_df = local_df.reindex(columns=columns, fill_value="")
+    snapshot_df = snapshot_df.reindex(columns=columns, fill_value="")
+    key_columns = {
+        "rekap_laporan": [
+            "Waktu", "Nama_SPG", "Warkop_LKK", "Brand_Rokok",
+            "Nama_Konsumen", "No_HP",
+        ],
+        "rekap_supervisi": [
+            "Waktu", "Promotor", "Nama_Supervisi", "Warkop_LKK",
+        ],
+        "jadwal_spg": ["Tanggal", "Kota", "Kecamatan"],
+        "master_warkop": ["Warkop_LKK", "Kecamatan", "Kota_Kab"],
+    }.get(dataset_name, [])
+    if not key_columns or not set(key_columns).issubset(columns):
+        key_columns = columns
+
+    def row_key(row):
+        selected = key_columns
+        if any(not _norm_entry_cell(row.get(column, "")) for column in selected):
+            selected = columns
+        return tuple(_norm_entry_cell(row.get(column, "")) for column in selected)
+
+    records = {}
+    for row in local_df.to_dict("records"):
+        records[row_key(row)] = row
+    for row in snapshot_df.to_dict("records"):
+        records[row_key(row)] = row
+    merged = pd.DataFrame(records.values(), columns=columns)
+    return df_to_sheet_rows(merged)
+
+
+def _merge_snapshot_value(local_value, snapshot_value):
+    if isinstance(local_value, dict) and isinstance(snapshot_value, dict):
+        merged = dict(local_value)
+        for key, value in snapshot_value.items():
+            merged[key] = (
+                _merge_snapshot_value(local_value[key], value)
+                if key in local_value
+                else value
+            )
+        return merged
+    if isinstance(local_value, list) and isinstance(snapshot_value, list):
+        all_items_have_id = all(
+            isinstance(item, dict) and item.get("id")
+            for item in [*local_value, *snapshot_value]
+        )
+        if all_items_have_id:
+            merged_by_id = {str(item["id"]): item for item in local_value}
+            for item in snapshot_value:
+                merged_by_id[str(item["id"])] = item
+            return list(merged_by_id.values())
+        merged = list(local_value)
+        seen = {
+            json.dumps(item, ensure_ascii=False, sort_keys=True, default=google_json_default)
+            for item in merged
+        }
+        for item in snapshot_value:
+            identity = json.dumps(
+                item, ensure_ascii=False, sort_keys=True, default=google_json_default
+            )
+            if identity not in seen:
+                merged.append(item)
+                seen.add(identity)
+        return merged
+    return snapshot_value if snapshot_value is not None else local_value
+
+
+def _snapshot_for_restore_mode(snapshot, mode):
+    if mode not in RESTORE_MODE_LABELS:
+        raise ValueError(f"Mode restore tidak dikenal: {mode}")
+    if mode == "merge":
+        local_snapshot = load_supabase_backup_data()
+        datasets = dict(local_snapshot.get("datasets", {}))
+        for name, rows in snapshot.get("datasets", {}).items():
+            datasets[name] = _merge_snapshot_rows(
+                datasets.get(name), rows, name
+            )
+        master_data = dict(local_snapshot.get("master_data", {}))
+        for name, value in snapshot.get("master_data", {}).items():
+            master_data[name] = _merge_snapshot_value(
+                master_data.get(name), value
+            )
+    else:
+        datasets = dict(snapshot.get("datasets", {}))
+        master_data = dict(snapshot.get("master_data", {}))
+        if mode == "master_replace":
+            datasets = {
+                name: value for name, value in datasets.items()
+                if name in RESTORE_MASTER_DATASETS
+            }
+            master_data = {
+                name: value for name, value in master_data.items()
+                if name in RESTORE_MASTER_KEYS
+            }
+        elif mode == "data_replace":
+            datasets = {
+                name: value for name, value in datasets.items()
+                if name in RESTORE_DATASETS
+            }
+            master_data = {
+                name: value for name, value in master_data.items()
+                if name in RESTORE_DATA_KEYS
+            }
+    return {**snapshot, "datasets": datasets, "master_data": master_data}
+
+
+def _write_restore_safety_snapshot() -> str:
+    snapshot = load_supabase_backup_data()
+    from restore_crash_recovery import restore_files_durable
+    restore_files_durable({
+        RESTORE_SAFETY_SNAPSHOT_FILE: json.dumps(
+            snapshot, ensure_ascii=False, indent=2, default=google_json_default
+        ).encode("utf-8")
+    })
+    return RESTORE_SAFETY_SNAPSHOT_FILE
+
+
+def restore_supabase_backup(
+    snapshot,
+    include_warkop_data: bool = True,
+    skip_datasets=(),
+    mode: str = "full_replace",
+):
     if not isinstance(snapshot, dict):
         raise RuntimeError("Format backup Supabase tidak valid.")
 
-    if snapshot.get("backup_version") != 1:
-        raise RuntimeError("Versi backup tidak didukung.")
+    validate_supabase_snapshot(snapshot)
+    if not isinstance(snapshot.get("datasets"), dict) or not isinstance(
+        snapshot.get("master_data"), dict
+    ):
+        raise RuntimeError("Struktur data backup Supabase tidak lengkap.")
+    snapshot = _snapshot_for_restore_mode(snapshot, mode)
 
     datasets = snapshot.get("datasets")
     master_data = snapshot.get("master_data")
-
-    if not isinstance(datasets, dict) or not isinstance(master_data, dict):
-        raise RuntimeError("Struktur data backup Supabase tidak lengkap.")
 
     dataset_specs = {
         "rekap_laporan": (DB_FILE, EXPECTED_COLUMNS, "csv"),
         "rekap_supervisi": (DB_SUPERVISI_KONTAK_FILE, EXPECTED_SUPERVISI_COLUMNS, "csv"),
         "jadwal_spg": (JADWAL_SPG_FILE, None, "excel"),
     }
-    if include_warkop_data:
+    if mode == "master_replace":
+        dataset_specs = {
+            name: spec for name, spec in dataset_specs.items()
+            if name in RESTORE_MASTER_DATASETS
+        }
+    elif mode == "data_replace":
+        dataset_specs = {
+            name: spec for name, spec in dataset_specs.items()
+            if name in RESTORE_DATASETS
+        }
+    if include_warkop_data and mode in {"full_replace", "master_replace", "merge"}:
         dataset_specs["master_warkop"] = (MASTER_LOKASI_FILE, None, "excel")
 
     master_file_paths = {
@@ -2019,9 +2213,10 @@ def restore_supabase_backup(snapshot, include_warkop_data: bool = True, skip_dat
         "stok_supervisi": STOK_SUPERVISI_FILE,
         "titik_lkk_aktif": LOCKED_LKK_POINT_FILE,
         "geojson_index": GEOJSON_INDEX_FILE,
+        "geojson_files": None,
         "data_event": EVENT_DATA_FILE,
     }
-    if include_warkop_data:
+    if include_warkop_data and mode in {"full_replace", "data_replace", "merge"}:
         master_file_paths["status_warkop"] = WARKOP_VISIT_STATUS_FILE
     required_masters = {
         "nama_spg",
@@ -2034,17 +2229,26 @@ def restore_supabase_backup(snapshot, include_warkop_data: bool = True, skip_dat
         "plat_kendaraan",
         "jadwal_detail",
     }
+    if mode == "data_replace":
+        required_masters = set()
+    required_datasets = set(dataset_specs) - {"master_warkop"}
 
     file_contents = {}
+    dataset_counts = {}
 
     for dataset_name, (file_path, expected_columns, file_type) in dataset_specs.items():
         if dataset_name in skip_datasets:
             continue
         rows = datasets.get(dataset_name)
         # Backup lama belum memuat master Warkop: pertahankan file lokal.
-        if dataset_name == "master_warkop" and (not isinstance(rows, list) or len(rows) < 2):
+        if dataset_name == "master_warkop" and (
+            not isinstance(rows, list)
+            or (not rows and not snapshot.get("snapshot_sha256"))
+        ):
             continue
         if not isinstance(rows, list):
+            if dataset_name not in required_datasets:
+                continue
             raise RuntimeError(
                 f"Data `{dataset_name}` tidak ditemukan pada backup Supabase."
             )
@@ -2065,9 +2269,9 @@ def restore_supabase_backup(snapshot, include_warkop_data: bool = True, skip_dat
             excel_buffer = BytesIO()
             dataframe.to_excel(excel_buffer, index=False)
             file_contents[file_path] = excel_buffer.getvalue()
+        dataset_counts[dataset_name] = len(dataframe)
 
-    # Safety: a null master in a snapshot means unavailable, not delete.
-    # Preserve existing local masters instead of removing them during restore.
+    # Missing optional fields in legacy snapshots leave local values untouched.
     for master_name, file_path in master_file_paths.items():
         if master_name not in master_data:
             if master_name in required_masters:
@@ -2076,7 +2280,41 @@ def restore_supabase_backup(snapshot, include_warkop_data: bool = True, skip_dat
                 )
             continue
         master_value = master_data[master_name]
+        if master_name == "geojson_files" and master_value is None:
+            if snapshot.get("snapshot_sha256"):
+                master_value = {}
+            else:
+                continue
         if master_value is None:
+            if snapshot.get("snapshot_sha256"):
+                file_contents[file_path] = None
+            continue
+        if master_name == "geojson_files":
+            if not isinstance(master_value, dict):
+                raise RuntimeError("Format file GeoJSON pada backup tidak valid.")
+            included = set()
+            for filename, content in master_value.items():
+                if (
+                    not isinstance(filename, str)
+                    or os.path.basename(filename) != filename
+                    or not filename.lower().endswith(".geojson")
+                    or not isinstance(content, str)
+                ):
+                    raise RuntimeError("Path atau isi GeoJSON pada backup tidak valid.")
+                try:
+                    json.loads(content)
+                except ValueError as exc:
+                    raise RuntimeError(
+                        f"GeoJSON `{filename}` pada backup tidak valid."
+                    ) from exc
+                target = os.path.join("geojson_by_kecamatan", filename)
+                file_contents[target] = content.encode("utf-8")
+                included.add(os.path.abspath(target))
+            if mode != "merge":
+                for filename in os.listdir("geojson_by_kecamatan") if os.path.isdir("geojson_by_kecamatan") else []:
+                    target = os.path.join("geojson_by_kecamatan", filename)
+                    if filename.lower().endswith(".geojson") and os.path.abspath(target) not in included:
+                        file_contents[target] = None
             continue
         file_contents[file_path] = json.dumps(
             master_value, ensure_ascii=False, indent=2
@@ -2085,7 +2323,8 @@ def restore_supabase_backup(snapshot, include_warkop_data: bool = True, skip_dat
     if "master_bumo" in master_data:
         master_bumo = master_data["master_bumo"]
         if master_bumo is None:
-            pass  # Keep the existing master if snapshot has no BUMO data.
+            if snapshot.get("snapshot_sha256"):
+                file_contents[MASTER_BUMO_FILE] = None
         else:
             if not isinstance(master_bumo, list):
                 raise RuntimeError("Format data master `master_bumo` tidak valid.")
@@ -2093,11 +2332,20 @@ def restore_supabase_backup(snapshot, include_warkop_data: bool = True, skip_dat
             sheet_rows_to_df(master_bumo).to_excel(bumo_buffer, index=False)
             file_contents[MASTER_BUMO_FILE] = bumo_buffer.getvalue()
 
+    if not file_contents:
+        raise RuntimeError("Tidak ada data yang cocok dengan mode restore ini.")
+    safety_snapshot = _write_restore_safety_snapshot()
     from restore_crash_recovery import restore_files_durable
     restore_files_durable(file_contents)
     st.cache_data.clear()
     st.cache_resource.clear()
     refresh_target_rules()
+    return {
+        "mode": mode,
+        "datasets": dataset_counts,
+        "files_written": len(file_contents),
+        "safety_snapshot": safety_snapshot,
+    }
 
 
 _AUTO_RESTORE_ENV_KEY = "AYU_AUTO_RESTORE_RESULT"
@@ -2112,7 +2360,12 @@ def restore_newer_event_backup(snapshot_created_at: str) -> bool:
     except (RuntimeError, TypeError, ValueError):
         return False
     if newer:
-        write_json_atomic(EVENT_DATA_FILE, event_backup["data"])
+        from restore_crash_recovery import restore_files_durable
+        restore_files_durable({
+            EVENT_DATA_FILE: json.dumps(
+                event_backup["data"], ensure_ascii=False, indent=2
+            ).encode("utf-8")
+        })
     return bool(newer)
 
 
@@ -2170,10 +2423,13 @@ def auto_restore_from_supabase_on_startup() -> dict:
     os.environ[_AUTO_RESTORE_ENV_KEY] = json.dumps({"status": "running"})
     result = _auto_restore_from_supabase_impl()
     # Setelah snapshot master dipulihkan, putar ulang entry transaksi terbaru dari app_entries.
-    try:
-        result["replay"] = replay_supabase_entries_into_local(result.get("captured_at"))
-    except Exception as exc:
-        result["replay_error"] = str(exc)
+    if result.get("status") == "restored":
+        try:
+            result["replay"] = replay_supabase_entries_into_local(
+                result.get("captured_at")
+            )
+        except Exception as exc:
+            result["replay_error"] = str(exc)
     os.environ[_AUTO_RESTORE_ENV_KEY] = json.dumps(result)
     return result
 
@@ -2182,28 +2438,11 @@ def _auto_restore_from_supabase_impl() -> dict:
     try:
         backup = get_latest_supabase_backup(timeout=(5, 60))
         snapshot = backup.get("data")
-        if not isinstance(snapshot, dict) or snapshot.get("backup_version") != 1:
+        if not isinstance(snapshot, dict):
             return {"status": "skipped", "message": "Format backup Supabase tidak valid."}
-
-        snapshot = _merge_startup_spg_names(snapshot)
-
-        # Lock titik LKK hari ini di file lokal lebih baru daripada backup: simpan lalu pulihkan.
-        local_lock_bytes = None
-        try:
-            if os.path.exists(LOCKED_LKK_POINT_FILE):
-                with open(LOCKED_LKK_POINT_FILE, "rb") as lock_file:
-                    local_lock_bytes = lock_file.read()
-        except OSError:
-            local_lock_bytes = None
-
-        restore_supabase_backup(snapshot)
+        validate_supabase_snapshot(snapshot)
+        restore_summary = restore_supabase_backup(snapshot)
         restore_newer_event_backup(backup.get("created_at", ""))
-        if local_lock_bytes:
-            try:
-                with open(LOCKED_LKK_POINT_FILE, "wb") as lock_file:
-                    lock_file.write(local_lock_bytes)
-            except OSError:
-                pass
         st.cache_data.clear()
 
         with open(RESTORE_BOOT_FLAG_FILE, "w", encoding="utf-8") as flag_file:
@@ -2216,6 +2455,7 @@ def _auto_restore_from_supabase_impl() -> dict:
             "status": "restored",
             "created_at": backup.get("created_at", ""),
             "captured_at": snapshot.get("captured_at") or backup.get("created_at", ""),
+            "restore": restore_summary,
         }
     except Exception as exc:
         return {"status": "error", "message": str(exc)}
@@ -2308,6 +2548,7 @@ def execute_supabase_sql(query, max_rows=1000):
 # Source: core/supabase_sync.py
 _QUEUE_LOCK = threading.RLock()
 _ENTRY_TYPES = {"spg_sale", "supervisor_report"}
+_ENTRY_OPERATIONS = {"insert", "update", "delete"}
 
 
 # Protect the on-disk queue across Streamlit workers/processes on Linux.
@@ -2346,17 +2587,52 @@ def _read_queue(queue_path):
     return queue
 
 
-def enqueue_supabase_entry(entry_type, data, queue_path=SUPABASE_ENTRY_QUEUE_FILE):
+def _entry_key_columns(entry_type):
+    return {
+        "spg_sale": [
+            "Waktu", "Nama_SPG", "Warkop_LKK", "Brand_Rokok",
+            "Nama_Konsumen", "No_HP",
+        ],
+        "supervisor_report": [
+            "Waktu", "Promotor", "Nama_Supervisi", "Warkop_LKK",
+        ],
+    }[entry_type]
+
+
+def _stable_entry_record_id(entry_type, data):
+    key = _entry_dedupe_key(data, _entry_key_columns(entry_type))
+    payload = json.dumps([entry_type, key], ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def enqueue_supabase_entry(
+    entry_type,
+    data,
+    queue_path=SUPABASE_ENTRY_QUEUE_FILE,
+    operation="insert",
+    record_id=None,
+    previous_data=None,
+):
     if entry_type not in _ENTRY_TYPES:
         raise ValueError(f"Tipe entry Supabase tidak dikenal: {entry_type}")
     if not isinstance(data, dict):
         raise ValueError("Data entry Supabase harus berupa object.")
+    if operation not in _ENTRY_OPERATIONS:
+        raise ValueError(f"Operasi entry Supabase tidak dikenal: {operation}")
+    if previous_data is not None and not isinstance(previous_data, dict):
+        raise ValueError("Data sebelumnya harus berupa object.")
+    identity_data = previous_data if previous_data is not None else data
+    identity = str(record_id or _stable_entry_record_id(entry_type, identity_data))
 
     entry = {
         "id": str(uuid.uuid4()),
         "entry_type": entry_type,
+        "operation": operation,
+        "record_id": identity,
         "data": data,
     }
+    if previous_data is not None:
+        entry["previous_data"] = previous_data
     with _supabase_queue_guard(queue_path):
         queue = _read_queue(queue_path)
         queue.append(entry)
@@ -2423,11 +2699,15 @@ def _entry_dedupe_key(row: dict, key_columns) -> tuple:
     return tuple(values)
 
 
+def _normalize_entry_data(data, columns):
+    return {
+        column: "" if data.get(column) is None else str(data.get(column))
+        for column in columns
+    }
+
+
 def replay_supabase_entries_into_local(since: str | None = None) -> dict:
-    """Gabungkan entry penjualan SPG & kontak supervisi dari tabel Supabase `app_entries`
-    ke file CSV lokal (tanpa duplikat). Backup snapshot hanya dibuat saat master berubah,
-    sehingga setelah server restart data transaksi terbaru hanya ada di `app_entries`.
-    Aman dijalankan berulang (idempoten) dan tidak pernah menghapus baris lokal."""
+    """Replay journal insert/update/delete secara idempoten ke dua dataset transaksi."""
     supabase_url, supabase_key = get_supabase_config()
     headers = {
         "apikey": supabase_key,
@@ -2439,14 +2719,13 @@ def replay_supabase_entries_into_local(since: str | None = None) -> dict:
     # Entry lama sudah ada di snapshot (atau sengaja dihapus admin): jangan dihidupkan lagi.
     since_filter = {}
     if since:
-        cutoff = pd.Timestamp(since) - pd.Timedelta(minutes=2)
-        since_filter = {"created_at": f"gte.{cutoff.isoformat()}"}
+        since_filter = {"created_at": f"gte.{pd.Timestamp(since).isoformat()}"}
     while True:
         response = requests.get(
             f"{supabase_url}/rest/v1/app_entries",
             params={
-                "select": "entry_type,data",
-                "order": "id.asc",
+                "select": "id,entry_type,operation,record_id,previous_data,data,created_at",
+                "order": "created_at.asc,id.asc",
                 "limit": str(page_size),
                 "offset": str(offset),
                 **since_filter,
@@ -2467,24 +2746,17 @@ def replay_supabase_entries_into_local(since: str | None = None) -> dict:
         "spg_sale": (
             DB_FILE,
             EXPECTED_COLUMNS,
-            ["Waktu", "Nama_SPG", "Warkop_LKK", "Brand_Rokok", "Nama_Konsumen", "No_HP", "Jumlah_Bungkus"],
+            _entry_key_columns("spg_sale"),
         ),
         "supervisor_report": (
             DB_SUPERVISI_KONTAK_FILE,
             EXPECTED_SUPERVISI_COLUMNS,
-            ["Waktu", "Promotor", "Nama_Supervisi", "Warkop_LKK", "Jumlah_Kontak_Manual"],
+            _entry_key_columns("supervisor_report"),
         ),
     }
-    summary = {"fetched": len(entries), "added": {}}
+    summary = {"fetched": len(entries), "inserted": {}, "updated": {}, "deleted": {}}
+    replacements = {}
     for entry_type, (path, columns, key_columns) in targets.items():
-        incoming = [
-            item["data"]
-            for item in entries
-            if item.get("entry_type") == entry_type and isinstance(item.get("data"), dict)
-        ]
-        if not incoming:
-            summary["added"][entry_type] = 0
-            continue
         if os.path.exists(path):
             local_df = pd.read_csv(path, dtype=str, keep_default_na=False)
         else:
@@ -2493,23 +2765,58 @@ def replay_supabase_entries_into_local(since: str | None = None) -> dict:
             if column not in local_df.columns:
                 local_df[column] = ""
         local_df = local_df[columns]
-        seen = {
-            _entry_dedupe_key(row, key_columns)
-            for row in local_df.to_dict("records")
-        }
-        new_rows = []
-        for data in incoming:
-            row = {column: ("" if data.get(column) is None else str(data.get(column))) for column in columns}
-            key = _entry_dedupe_key(row, key_columns)
-            if key in seen:
-                continue
-            seen.add(key)
-            new_rows.append(row)
-        summary["added"][entry_type] = len(new_rows)
-        if new_rows:
-            merged = pd.concat([local_df, pd.DataFrame(new_rows, columns=columns)], ignore_index=True)
-            write_dataframe_atomic(merged, path)
-    if any(summary["added"].values()):
+        records = local_df.to_dict("records")
+        for operation in ("insert", "update", "delete"):
+            summary[{"insert": "inserted", "update": "updated", "delete": "deleted"}[operation]][entry_type] = 0
+        relevant = [
+            item for item in entries
+            if item.get("entry_type") == entry_type
+            and isinstance(item.get("data"), dict)
+        ]
+        for item in relevant:
+            operation = item.get("operation") or "insert"
+            if operation not in _ENTRY_OPERATIONS:
+                raise RuntimeError(f"Operasi entry Supabase tidak valid: {operation}")
+            data = _normalize_entry_data(item["data"], columns)
+            previous = item.get("previous_data")
+            lookup = _normalize_entry_data(
+                previous if isinstance(previous, dict) else item["data"], columns
+            )
+            target_key = _entry_dedupe_key(lookup, key_columns)
+            match_index = next(
+                (
+                    index for index, row in enumerate(records)
+                    if _entry_dedupe_key(row, key_columns) == target_key
+                ),
+                None,
+            )
+            if operation == "update" and match_index is None:
+                updated_key = _entry_dedupe_key(data, key_columns)
+                match_index = next(
+                    (
+                        index for index, row in enumerate(records)
+                        if _entry_dedupe_key(row, key_columns) == updated_key
+                    ),
+                    None,
+                )
+            if operation == "delete":
+                if match_index is not None:
+                    records.pop(match_index)
+                    summary["deleted"][entry_type] += 1
+            elif operation == "update":
+                if match_index is None:
+                    records.append(data)
+                else:
+                    records[match_index] = data
+                summary["updated"][entry_type] += 1
+            elif match_index is None:
+                records.append(data)
+                summary["inserted"][entry_type] += 1
+        merged = pd.DataFrame(records, columns=columns)
+        replacements[path] = merged.to_csv(index=False).encode("utf-8")
+    if replacements:
+        from restore_crash_recovery import restore_files_durable
+        restore_files_durable(replacements)
         st.cache_data.clear()
     return summary
 
@@ -9824,7 +10131,9 @@ def _save_spg_consumer_report(data: dict, form_nonce: int) -> None:
     )
 
 
-def _backup_restore_preview(source: str, payload: dict) -> pd.DataFrame:
+def _backup_restore_preview(source: str, payload: dict, mode: str = "full_replace") -> pd.DataFrame:
+    if mode not in RESTORE_MODE_LABELS:
+        raise ValueError(f"Mode restore tidak dikenal: {mode}")
     dataset_labels = {
         "rekap_laporan": "Rekap laporan SPG",
         "rekap_supervisi": "Laporan supervisi",
@@ -9839,8 +10148,10 @@ def _backup_restore_preview(source: str, payload: dict) -> pd.DataFrame:
     )
 
     if is_full_snapshot:
-        if source == "Supabase" and payload.get("backup_version") != 1:
-            raise RuntimeError("Versi atau format backup Supabase tidak didukung.")
+        if source == "Supabase":
+            validate_supabase_snapshot(payload)
+        elif "snapshot_sha256" in payload:
+            validate_supabase_snapshot(payload)
         datasets = payload.get("datasets")
         master_data = payload.get("master_data")
         if not isinstance(datasets, dict) or not isinstance(master_data, dict):
@@ -9872,9 +10183,17 @@ def _backup_restore_preview(source: str, payload: dict) -> pd.DataFrame:
         raise RuntimeError("Sumber backup tidak dikenali.")
 
     preview_rows = []
+    active_datasets = (
+        set(dataset_labels)
+        if mode in {"full_replace", "merge"}
+        else RESTORE_MASTER_DATASETS
+        if mode == "master_replace"
+        else RESTORE_DATASETS
+    )
     dataset_frames = {}
     for dataset_name, label in dataset_labels.items():
-        if (source == "Supabase" and dataset_name == "master_warkop"
+        if (source == "Supabase" and "snapshot_sha256" not in payload
+                and dataset_name == "master_warkop"
                 and len(datasets.get(dataset_name) or []) < 2):
             dataset_frames[dataset_name] = pd.DataFrame()
             preview_rows.append(
@@ -9908,11 +10227,17 @@ def _backup_restore_preview(source: str, payload: dict) -> pd.DataFrame:
             action = "Akan dikosongkan"
         else:
             action = "Akan diganti"
+        if dataset_name in active_datasets and mode == "merge":
+            action = "Akan digabung" if row_count else "Tidak ada data baru"
         preview_rows.append(
-            {"Data": label, "Baris/item": row_count, "Tindakan": action}
+            {
+                "Data": label,
+                "Baris/item": row_count,
+                "Tindakan": action if dataset_name in active_datasets else "Tidak diubah oleh mode ini",
+            }
         )
 
-    if source != "Supabase":
+    if source != "Supabase" and mode in {"full_replace", "master_replace", "merge"}:
         warkop_frame = dataset_frames["master_warkop"]
         latitude_column = next(
             (column for column in warkop_frame.columns if str(column).strip().casefold() == "latitude"),
@@ -9962,34 +10287,48 @@ def _backup_restore_preview(source: str, payload: dict) -> pd.DataFrame:
             "titik_lkk_aktif": "Titik LKK aktif",
             "master_bumo": "Master BUMO",
             "geojson_index": "Indeks GeoJSON",
+            "geojson_files": "File GeoJSON kecamatan",
+            "data_event": "Event dan transaksi Event",
         }
-        if source != "Supabase":
-            master_labels["status_warkop"] = "Status kunjungan Warkop"
+        master_labels.update({
+            "status_warkop": "Status kunjungan Warkop",
+            "stok_supervisi": "Stok Supervisi",
+            "titik_lkk_aktif": "Titik LKK aktif",
+        })
+        active_masters = (
+            RESTORE_MASTER_KEYS | RESTORE_DATA_KEYS
+            if mode in {"full_replace", "merge"}
+            else RESTORE_MASTER_KEYS
+            if mode == "master_replace"
+            else RESTORE_DATA_KEYS
+        )
         for master_name, label in master_labels.items():
             value = master_data.get(master_name)
-            count = len(value) if isinstance(value, (dict, list)) else int(value is not None)
+            count = (
+                len(value) if isinstance(value, (dict, list))
+                else int(value is not None)
+            )
             if master_name not in master_data:
                 action = "Dipertahankan (tidak ada di Sheet)"
-            elif master_name in {"akses_user", "status_warkop"} and value is None:
-                action = "Dipertahankan (tidak ada di backup)"
             elif value is None:
-                action = "File lokal akan dihapus"
+                action = "Dipertahankan (tidak ada di backup)"
             else:
                 action = "Akan diganti"
+            if master_name in active_masters and mode == "merge":
+                action = (
+                    "Akan digabung"
+                    if value not in (None, {}, [])
+                    else "Tidak ada item baru"
+                )
+            if master_name not in active_masters:
+                action = "Tidak diubah oleh mode ini"
             preview_rows.append(
                 {"Data": label, "Baris/item": count, "Tindakan": action}
             )
-        if source == "Supabase":
-            preview_rows.append(
-                {
-                    "Data": "Status kunjungan Warkop",
-                    "Baris/item": 0,
-                    "Tindakan": "Dikecualikan; data lokal dipertahankan",
-                }
-            )
     return pd.DataFrame(preview_rows)
 
-def _restore_google_sheet_data(data_gs: dict):
+
+def _restore_google_sheet_data(data_gs: dict, mode: str = "full_replace"):
     if not isinstance(data_gs, dict):
         raise RuntimeError("Data dari Google Sheet tidak valid.")
 
@@ -10005,59 +10344,25 @@ def _restore_google_sheet_data(data_gs: dict):
                 **data_gs["master_data"],
             },
         }
-        restore_supabase_backup(merged_snapshot)
-        return
+        merged_snapshot.pop("snapshot_sha256", None)
+        return restore_supabase_backup(merged_snapshot, mode=mode)
 
-    datasets = {
-        "rekap_laporan": (
-            save_database,
-            EXPECTED_COLUMNS,
-        ),
-        "rekap_supervisi": (
-            save_supervisi_database,
-            EXPECTED_SUPERVISI_COLUMNS,
-        ),
-        "jadwal_spg": (
-            save_jadwal_spg,
-            None,
-        ),
-        "master_warkop": (
-            save_master_lokasi_excel,
-            None,
-        ),
+    local_snapshot = load_supabase_backup_data()
+    merged_snapshot = {
+        **local_snapshot,
+        "datasets": {**local_snapshot["datasets"], **data_gs},
     }
-
-    for dataset_name, (save_func, expected_columns) in datasets.items():
-        if dataset_name not in data_gs:
-            continue
-
-        rows = data_gs.get(dataset_name)
-        if not isinstance(rows, list) or not rows:
-            continue
-
-        df = sheet_rows_to_df(
-            rows,
-            expected_columns,
-        )
-
-        result = save_func(df)
-
-        if result is False:
-            raise RuntimeError(
-                f"Gagal restore dataset: {dataset_name}"
-            )
-
-    st.cache_data.clear()
-    st.cache_resource.clear()
-    refresh_target_rules()
+    merged_snapshot.pop("snapshot_sha256", None)
+    return restore_supabase_backup(merged_snapshot, mode=mode)
 
 
 def render_google_sheet_backup_controls():
     pending_restore_key = "admin_pending_data_restore"
     with st.expander("☁️ Backup & Load Data", expanded=True):
         st.caption(
-            "Backup Supabase dan Google Sheets mencadangkan seluruh data aplikasi, "
-            "termasuk master Warkop/LKK, status kunjungan, dan Data Event (Supabase)."
+            "Snapshot Supabase mencakup data aplikasi, termasuk master Warkop/LKK, "
+            "status kunjungan, data Event, dan GeoJSON. Google Sheets tetap mengikuti "
+            "daftar tab backup yang dikonfigurasi."
         )
 
         try:
@@ -10165,6 +10470,7 @@ def render_google_sheet_backup_controls():
                         "created_at": backup.get("created_at", ""),
                         "is_latest": selected_backup_id in (None, next(iter(backup_choices), None)),
                     }
+                    st.session_state["admin_restore_mode"] = "full_replace"
                     st.session_state["confirm_data_restore_understood"] = False
             except Exception as e:
                 st.error(f"Error load Supabase: {e}")
@@ -10202,6 +10508,7 @@ def render_google_sheet_backup_controls():
                                 "payload": data_gs,
                                 "created_at": "",
                             }
+                        st.session_state["admin_restore_mode"] = "full_replace"
                         st.session_state["confirm_data_restore_understood"] = False
                     else:
                         st.error("❌ " + res_json.get("message", "Gagal load."))
@@ -10212,8 +10519,14 @@ def render_google_sheet_backup_controls():
         if pending_restore:
             source = pending_restore["source"]
             payload = pending_restore["payload"]
+            selected_mode = st.selectbox(
+                "Mode pemulihan",
+                options=list(RESTORE_MODE_LABELS),
+                format_func=lambda value: RESTORE_MODE_LABELS[value],
+                key="admin_restore_mode",
+            )
             try:
-                preview = _backup_restore_preview(source, payload)
+                preview = _backup_restore_preview(source, payload, selected_mode)
             except (RuntimeError, TypeError, ValueError) as exc:
                 st.error(f"Pratinjau backup tidak dapat dibuat: {exc}")
                 st.session_state.pop(pending_restore_key, None)
@@ -10223,14 +10536,13 @@ def render_google_sheet_backup_controls():
                 if is_full_backup_source:
                     created_at = pending_restore.get("created_at") or "tidak tersedia"
                     st.warning(
-                        f"Backup {source} ({created_at}) akan mengganti data lokal, "
-                        "termasuk data master dan jadwal."
+                        f"Backup {source} ({created_at}); mode **{RESTORE_MODE_LABELS[selected_mode]}**. "
+                        "Pratinjau di bawah menunjukkan data yang akan berubah."
                     )
                 else:
                     st.warning(
-                        "Dataset Google Sheet yang berisi data akan mengganti data lokal. "
-                        "Dataset yang tidak tersedia dilewati; dataset header-only akan "
-                        "mengosongkan data lokal."
+                        f"Mode **{RESTORE_MODE_LABELS[selected_mode]}**. "
+                        "Dataset yang tidak tercantum di snapshot tidak diubah."
                     )
                 st.dataframe(preview, hide_index=True, width="stretch")
 
@@ -10291,21 +10603,49 @@ def render_google_sheet_backup_controls():
                     try:
                         with st.spinner(f"Memulihkan data dari {source}..."):
                             if is_full_backup_source:
-                                restore_supabase_backup(payload)
+                                restore_summary = restore_supabase_backup(
+                                    payload, mode=selected_mode
+                                )
                                 if source == "Supabase":
                                     captured = payload.get("captured_at") or pending_restore.get("created_at")
-                                    # Versi terbaru: ikutkan Data Event yang lebih baru.
-                                    if pending_restore.get("is_latest"):
+                                    if (
+                                        selected_mode in {"full_replace", "data_replace", "merge"}
+                                        and pending_restore.get("is_latest")
+                                    ):
                                         restore_newer_event_backup(pending_restore.get("created_at", ""))
-                                    replay_supabase_entries_into_local(captured)
+                                    if selected_mode in {"full_replace", "data_replace", "merge"}:
+                                        restore_summary["replay"] = replay_supabase_entries_into_local(captured)
                                     os.environ[_AUTO_RESTORE_ENV_KEY] = json.dumps({"status": "restored"})
                             else:
-                                _restore_google_sheet_data(payload)
+                                restore_summary = _restore_google_sheet_data(
+                                    payload, mode=selected_mode
+                                )
                     except Exception as e:
                         st.error(f"Gagal memulihkan data: {e}")
                     else:
                         st.session_state.pop(pending_restore_key, None)
-                        st.success(f"✅ Data berhasil dipulihkan dari {source}.")
+                        dataset_summary = ", ".join(
+                            f"{name}: {count} baris"
+                            for name, count in restore_summary["datasets"].items()
+                        ) or f"{restore_summary['files_written']} file"
+                        replay = restore_summary.get("replay", {})
+                        replay_counts = [
+                            sum(replay.get(action, {}).values())
+                            for action in ("inserted", "updated", "deleted")
+                        ]
+                        replay_text = (
+                            f" Replay entry: {replay_counts[0]} insert, "
+                            f"{replay_counts[1]} update, {replay_counts[2]} delete."
+                            if replay
+                            else ""
+                        )
+                        st.success(
+                            f"✅ Data berhasil dipulihkan dari {source} "
+                            f"dengan mode {RESTORE_MODE_LABELS[selected_mode]}. "
+                            f"Hasil: {dataset_summary}; {restore_summary['files_written']} file. "
+                            f"Safety snapshot: {restore_summary['safety_snapshot']}."
+                            f"{replay_text}"
+                        )
                         st.rerun()
 
 

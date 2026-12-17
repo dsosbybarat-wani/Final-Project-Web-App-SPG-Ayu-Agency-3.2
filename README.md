@@ -185,10 +185,12 @@ ADMIN_PASSWORD = "<strong-random-password>"
 ### Backup Supabase
 
 1. Tombol **Backup ke Supabase** menyimpan snapshot ke tabel
-   `public.app_backups` melalui Supabase REST API. Snapshot mencakup rekap laporan,
-   rekap supervisi, jadwal, dan file master JSON. Master daftar Warkop/LKK serta
-   status kunjungannya tidak disertakan; riwayat laporan dan titik GPS yang dikunci
-   Supervisi tetap dicadangkan.
+   `public.app_backups` melalui Supabase REST API. Snapshot mencakup rekap laporan
+   dan Supervisi, jadwal dan detail/auditnya, master Warkop/LKK, status kunjungan,
+   Master BUMO, stok, titik LKK terkunci, pengaturan geotag, data Event, foto SPG,
+   hak akses, GeoJSON, serta seluruh master dan konfigurasi. Snapshot baru memiliki
+   SHA-256 fingerprint; snapshot versi 1 yang lebih lama tanpa fingerprint tetap
+   dapat dibaca.
 2. Buat tabel berikut di SQL Editor Supabase:
 
    ```sql
@@ -213,11 +215,13 @@ ADMIN_PASSWORD = "<strong-random-password>"
    SUPABASE_KEY = "<service-role-key>"
    ```
 
-4. Backup disimpan sebagai satu baris per operasi. Tombol **Load dari Supabase**
-   mengambil backup terbaru lalu mengganti data lokal yang tercakup dalam snapshot.
-   Master Warkop/LKK dan status kunjungan lokal dipertahankan saat restore, termasuk
-   ketika snapshot lama masih memuat data tersebut. Pemuatan Google Sheets tetap
-   mencakup master Warkop/LKK dan tersedia secara terpisah.
+4. Backup disimpan sebagai satu baris per operasi. Sebelum restore, aplikasi
+   menyimpan safety snapshot lokal di `.supabase_restore_safety/latest.json`.
+   Pratinjau dan konfirmasi wajib dilakukan sebelum perubahan. Pilih **Full replace**
+   untuk seluruh data, **Master replace** untuk master/konfigurasi/jadwal,
+   **Data replace** untuk laporan/rekap/transaksi, atau **Merge** untuk menambahkan
+   data tanpa menghapus lokal (data dengan identitas sama diambil dari snapshot).
+   Restore memakai jurnal durable untuk rollback setelah kegagalan/crash.
 
 ### Sinkronisasi Entry SPG dan Supervisi
 
@@ -235,6 +239,13 @@ create table if not exists public.app_entries (
 
 alter table public.app_entries enable row level security;
 ```
+
+Setelah tabel dibuat, terapkan migrasi
+[`supabase/migrations/202612170001_app_entries_mutations.sql`](supabase/migrations/202612170001_app_entries_mutations.sql)
+di SQL Editor untuk menambahkan operasi `insert`/`update`/`delete`, identitas
+record, data sebelum perubahan, dan indeks replay. Perubahan yang dikirim ulang
+memakai ID entry tetap agar retry tidak menggandakan operasi; startup menerapkan
+journal secara berurutan dan idempoten.
 
 Sinkronisasi menggunakan `SUPABASE_URL` dan `SUPABASE_KEY` yang sama dengan
 snapshot backup. Kunci service-role tetap hanya disimpan di Streamlit secrets atau
