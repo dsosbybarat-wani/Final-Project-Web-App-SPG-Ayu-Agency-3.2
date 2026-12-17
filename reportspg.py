@@ -1580,6 +1580,10 @@ def sheet_rows_to_df(rows, expected_columns=None):
     return dataframe
 
 
+class GoogleSheetBackupUnverifiedError(RuntimeError):
+    """Apps Script may have written the backup but returned no verifiable JSON."""
+
+
 def post_google_sheet(payload):
     """Post backup to GAS; classify HTML/redirect failures without leaking payload/token."""
     if not isinstance(payload, dict):
@@ -1609,13 +1613,19 @@ def post_google_sheet(payload):
         content_type = response.headers.get("Content-Type", "tidak diketahui")
         host = __import__("urllib.parse", fromlist=["urlparse"]).urlparse(response.url).hostname or "tidak diketahui"
         # Do not display response body: it may contain private account information.
-        raise RuntimeError(
+        message = (
             f"Google Apps Script mengembalikan bukan JSON (HTTP {response.status_code}; "
             f"Content-Type {content_type}; host akhir {host}). "
             "Kemungkinan halaman login/izin, deployment usang, atau error Google. "
             "Periksa Apps Script > Executions dan deployment Web App. "
             "Jangan ulangi backup sebelum memastikan apakah sheet sudah terisi."
-        ) from exc
+        )
+        if payload.get("action") == "backup" and response.status_code == 200:
+            raise GoogleSheetBackupUnverifiedError(
+                "Backup mungkin sudah tersimpan, tetapi respons tidak dapat diverifikasi. "
+                "Periksa isi sheet sebelum mencoba lagi. " + message
+            ) from exc
+        raise RuntimeError(message) from exc
     if not isinstance(result, dict):
         raise RuntimeError("Respons Apps Script harus berupa object JSON.")
     return result
@@ -10442,6 +10452,8 @@ def render_google_sheet_backup_controls():
                     )
                     if res_json.get("status") == "success":
                         st.success("✅ " + res_json.get("message", "Backup berhasil!"))
+            except GoogleSheetBackupUnverifiedError as e:
+                st.warning(str(e))
             except Exception as e:
                 st.error(f"Error backup: {e}")
 

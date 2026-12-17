@@ -122,6 +122,30 @@ class GoogleSheetBackupTests(unittest.TestCase):
         self.assertEqual(sent_payload["action"], "load")
         self.assertEqual(result, {"status": "success"})
 
+    @patch("reportspg.get_google_sheet_backup_token", return_value="secret-token")
+    @patch("reportspg.requests.post")
+    def test_successful_http_html_backup_is_reported_as_unverified_warning(
+        self, mock_post, _mock_token
+    ):
+        response = Mock()
+        response.status_code = 200
+        response.headers = {"Content-Type": "text/html; charset=utf-8"}
+        response.url = "https://script.google.com/macros/s/test/exec"
+        response.raise_for_status.return_value = None
+        response.json.side_effect = ValueError("not JSON")
+        mock_post.return_value = response
+
+        with self.assertRaises(reportspg.GoogleSheetBackupUnverifiedError) as error:
+            reportspg.post_google_sheet({
+                "action": "backup",
+                "backup_version": 1,
+                "datasets": {},
+                "master_data": {},
+            })
+
+        self.assertIn("Backup mungkin sudah tersimpan", str(error.exception))
+        self.assertIn("Jangan ulangi backup", str(error.exception))
+
     def test_backup_preview_includes_masters_and_preserves_missing_sheet_data(self):
         snapshot = {
             "backup_version": 1,
