@@ -6097,6 +6097,26 @@ def _filter_map_points_by_district(
     return dataframe.loc[district_keys.eq(selected_key)].copy()
 
 
+def _map_layers_for_mode(layers: list, mode: str) -> list:
+    polygon_layers = [
+        layer
+        for layer in layers
+        if getattr(layer, "id", None) == "layer_poligon_kecamatan"
+    ]
+    if mode == "Gabungan":
+        return list(layers)
+
+    layer_ids_by_mode = {
+        "Kunjungan SPG": {"layer_rute_spg", "layer_titik_spg"},
+        "Titik Warkop": {"layer_titik_warkop"},
+        "Titik Supervisi": {"layer_titik_supervisi"},
+    }
+    selected_ids = layer_ids_by_mode.get(mode, set())
+    return polygon_layers + [
+        layer for layer in layers if getattr(layer, "id", None) in selected_ids
+    ]
+
+
 def render_admin_map():
     import pydeck as pdk
 
@@ -6664,33 +6684,6 @@ def render_admin_map():
             "Titik master Warkop berwarna putih."
         )
 
-        def _layer_punya_field(layer, field):
-            data = getattr(layer, "data", None)
-            return (
-                isinstance(layer, pdk.Layer)
-                and isinstance(data, list)
-                and data
-                and isinstance(data[0], dict)
-                and field in data[0]
-            )
-
-        layers_poligon = [
-            lyr
-            for lyr in layers_list
-            if isinstance(getattr(lyr, "data", None), dict)
-            and getattr(lyr, "data", {}).get("type") == "FeatureCollection"
-        ]
-        layers_kunjungan = layers_poligon + [
-            lyr for lyr in layers_list if _layer_punya_field(lyr, "Urutan")
-        ]
-        layers_warkop = layers_poligon + [
-            lyr for lyr in layers_list if _layer_punya_field(lyr, "Nama")
-        ]
-        layers_supervisi = layers_poligon + [
-            lyr for lyr in layers_list if _layer_punya_field(lyr, "Nama_Supervisi")
-        ]
-        layers_gabungan = layers_list
-
         deck_tooltip = {
             "text": "{Tooltip_Text}",
             "style": {
@@ -6703,14 +6696,7 @@ def render_admin_map():
             },
         }
 
-        if mode_tampilan == "Kunjungan SPG":
-            deck_layers = layers_kunjungan
-        elif mode_tampilan == "Titik Warkop":
-            deck_layers = layers_warkop
-        elif mode_tampilan == "Titik Supervisi":
-            deck_layers = layers_supervisi
-        else:
-            deck_layers = layers_gabungan
+        deck_layers = _map_layers_for_mode(layers_list, mode_tampilan)
 
         if deck_layers:
             if mode_tampilan == "Kunjungan SPG":
