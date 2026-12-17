@@ -1520,48 +1520,43 @@ def sheet_rows_to_df(rows, expected_columns=None):
 
 
 def post_google_sheet(payload):
+    """Post backup to GAS; classify HTML/redirect failures without leaking payload/token."""
     if not isinstance(payload, dict):
         raise ValueError("Payload Google Sheet harus berupa object.")
+    token = get_google_sheet_backup_token()
+    if not token:
+        raise RuntimeError("GOOGLE_SHEET_TOKEN belum diatur di Streamlit Secrets.")
     payload = dict(payload)
-    payload["token"] = get_google_sheet_backup_token()
+    payload["token"] = token
     payload_json = json.dumps(payload, ensure_ascii=False, default=google_json_default)
-    headers = {"Content-Type": "text/plain; charset=utf-8"}
-
-    # Kirim POST tanpa auto-redirect agar body JSON tidak hilang saat 302
-    response = requests.post(
-        WEB_APP_URL,
-        data=payload_json.encode("utf-8"),
-        headers=headers,
-        allow_redirects=False,
-        timeout=(10, 120),
-    )
-
-    # Jika Google mengembalikan 302 redirect, ambil hasil JSON dari URL redirect
-    if response.status_code in (301, 302, 303, 307, 308):
-        redirect_url = response.headers.get("Location")
-        if not redirect_url:
-            raise RuntimeError("Google Apps Script mengembalikan redirect tanpa Location.")
-        response = requests.get(redirect_url, timeout=(10, 120))
-
+    if not str(WEB_APP_URL).startswith("https://script.google.com/macros/s/") or not str(WEB_APP_URL).endswith("/exec"):
+        raise RuntimeError("WEB_APP_URL bukan URL deployment Google Apps Script /exec yang valid.")
     try:
+        response = requests.post(
+            WEB_APP_URL,
+            data=payload_json.encode("utf-8"),
+            headers={"Content-Type": "text/plain; charset=utf-8"},
+            allow_redirects=True,
+            timeout=(15, 180),
+        )
         response.raise_for_status()
-    except requests.HTTPError as exc:
-        raise RuntimeError(
-            f"Google Apps Script mengembalikan HTTP {response.status_code} "
-            f"(Content-Type: {response.headers.get('Content-Type', 'tidak diketahui')})."
-        ) from exc
-
+    except requests.RequestException as exc:
+        raise RuntimeError("Koneksi Google Apps Script gagal. Periksa deployment, izin, dan log Executions.") from exc
     try:
         result = response.json()
     except ValueError as exc:
+        content_type = response.headers.get("Content-Type", "tidak diketahui")
+        host = __import__("urllib.parse", fromlist=["urlparse"]).urlparse(response.url).hostname or "tidak diketahui"
+        # Do not display response body: it may contain private account information.
         raise RuntimeError(
-            "Google Apps Script tidak mengembalikan JSON "
-            f"(HTTP {response.status_code}). "
-            "Pastikan Web App sudah di-deploy dengan akses 'Anyone'."
+            f"Google Apps Script mengembalikan bukan JSON (HTTP {response.status_code}; "
+            f"Content-Type {content_type}; host akhir {host}). "
+            "Kemungkinan halaman login/izin, deployment usang, atau error Google. "
+            "Periksa Apps Script > Executions dan deployment Web App. "
+            "Jangan ulangi backup sebelum memastikan apakah sheet sudah terisi."
         ) from exc
-
     if not isinstance(result, dict):
-        raise RuntimeError("Format respons Google Apps Script tidak valid.")
+        raise RuntimeError("Respons Apps Script harus berupa object JSON.")
     return result
 
 
