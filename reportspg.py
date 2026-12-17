@@ -6402,7 +6402,7 @@ def render_admin_map():
 
     if not df_warkop_titik.empty:
         st.caption(
-            f"🟡 Menampilkan {len(df_warkop_titik)} titik Warkop dari master."
+            f"⚪ Menampilkan {len(df_warkop_titik)} titik Warkop dari master."
         )
     else:
         st.caption(
