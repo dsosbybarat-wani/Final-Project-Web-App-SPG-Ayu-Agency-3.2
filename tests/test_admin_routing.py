@@ -32,6 +32,30 @@ class AdminRoutingTests(unittest.TestCase):
         self.assertIn("Kata Sandi Admin", input_labels)
         self.assertFalse(app.exception)
 
+    def test_admin_logout_returns_to_main_spg_supervisi_login(self):
+        app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "reportspg.py"))
+        app.query_params["page"] = "admin"
+        app.session_state["logged_in"] = True
+        app.session_state["admin_logged_in"] = True
+        app.session_state["admin_view"] = "Dashboard"
+
+        app.run(timeout=30)
+        logout_button = next(
+            button for button in app.button if button.label == "🔒 Keluar Mode Admin"
+        )
+        logout_button.click()
+        app.run(timeout=30)
+
+        button_labels = [button.label for button in app.button]
+        input_labels = [widget.label for widget in app.text_input]
+        self.assertNotIn("page", app.query_params)
+        self.assertFalse(app.session_state["logged_in"])
+        self.assertFalse(app.session_state["admin_logged_in"])
+        self.assertIn("📝 Masuk sebagai SPG", button_labels)
+        self.assertIn("👀 Masuk sebagai Supervisi", button_labels)
+        self.assertNotIn("Kata Sandi Admin", input_labels)
+        self.assertFalse(app.exception)
+
     def test_today_schedule_menu_shows_today_assignments_page(self):
         app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "reportspg.py"))
         app.query_params["page"] = "admin"

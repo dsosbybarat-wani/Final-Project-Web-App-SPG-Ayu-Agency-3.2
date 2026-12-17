@@ -8945,6 +8945,11 @@ def render_admin_sidebar():
             if st.button("🔒 Keluar Mode Admin", width="stretch"):
                 st.session_state["admin_logged_in"] = False
                 st.session_state["admin_view"] = "Dashboard"
+                st.session_state["logged_in"] = False
+                st.session_state["spg_authenticated_name"] = ""
+                st.session_state["show_titik_lkk_spg"] = False
+                st.session_state["login_mode"] = "SPG"
+                del st.query_params["page"]
                 st.rerun()
 
 # ====================================================
