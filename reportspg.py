@@ -5764,7 +5764,7 @@ def _filter_warkop_map_points(
         if str(sector).strip()
     }
     if not selected_sector_keys:
-        return df_warkop.copy()
+        return df_warkop.iloc[0:0].copy()
 
     sectors = df_warkop.get(
         "Sektor",
@@ -6027,20 +6027,18 @@ def _scheduled_district_names(scheduled_slots: list[dict]) -> list[str]:
     return sorted(districts.values(), key=str.casefold)
 
 
-def _map_district_options(
+def _filter_schedule_slots_by_district(
     scheduled_slots: list[dict],
-    df_warkop: pd.DataFrame,
-) -> list[str]:
-    districts = {
-        _normalize_district_key(name): name
-        for name in _scheduled_district_names(scheduled_slots)
-    }
-    if isinstance(df_warkop, pd.DataFrame) and "Sektor" in df_warkop.columns:
-        for value in df_warkop["Sektor"].dropna().astype(str):
-            district = _canonical_district_name(value.strip())
-            if district:
-                districts.setdefault(_normalize_district_key(district), district)
-    return sorted(districts.values(), key=str.casefold)
+    selected_district: str,
+) -> list[dict]:
+    if selected_district == "Semua Kecamatan/Sektor":
+        return list(scheduled_slots)
+    selected_key = _normalize_district_key(selected_district)
+    return [
+        slot
+        for slot in scheduled_slots
+        if _normalize_district_key(slot.get("kecamatan")) == selected_key
+    ]
 
 
 def _filter_map_points_by_district(
@@ -6146,6 +6144,11 @@ def render_admin_map():
                 team_options.update(
                     df_supervisi_all["Promotor"].dropna().astype(str).tolist()
                 )
+            team_options.update(
+                str(slot.get("team") or "").strip()
+                for slot in get_scheduled_slots_for_date(None)
+                if str(slot.get("team") or "").strip()
+            )
             list_team_filter = ["Semua Team"] + sorted(
                 team_options,
                 key=str.casefold,
@@ -6257,10 +6260,7 @@ def render_admin_map():
         )
         scheduled_slots = get_scheduled_slots_for_date(None)
 
-    district_options = _map_district_options(
-        scheduled_slots,
-        df_warkop_supervisi_lookup,
-    )
+    district_options = _scheduled_district_names(scheduled_slots)
     all_districts_label = "Semua Kecamatan/Sektor"
     district_filter_options = [all_districts_label, *district_options]
     district_filter_key = "peta_filter_kecamatan_geojson"
@@ -6270,12 +6270,16 @@ def render_admin_map():
         "Filter Kecamatan/Sektor",
         district_filter_options,
         key=district_filter_key,
-        help="Pilihan mencakup sektor jadwal dan master Warkop. Filter ini membatasi titik yang tampil di peta.",
+        help="Pilihan kecamatan mengikuti jadwal kunjungan pada tanggal dan Team yang dipilih.",
     )
-    if pilih_kecamatan == all_districts_label:
-        kecamatan_peta_terpilih = _scheduled_district_names(scheduled_slots)
-    else:
-        kecamatan_peta_terpilih = [_canonical_district_name(pilih_kecamatan)]
+    selected_schedule_slots = _filter_schedule_slots_by_district(
+        scheduled_slots,
+        pilih_kecamatan,
+    )
+    kecamatan_peta_terpilih = _scheduled_district_names(
+        selected_schedule_slots
+    )
+    if pilih_kecamatan != all_districts_label:
         df_filtered_map = _filter_map_points_by_district(
             df_filtered_map,
             pilih_kecamatan,
@@ -6333,7 +6337,7 @@ def render_admin_map():
 
     df_warkop_titik = _filter_warkop_map_points(
         df_warkop_titik,
-        [] if pilih_kecamatan == all_districts_label else [pilih_kecamatan],
+        kecamatan_peta_terpilih,
     )
 
     if not df_warkop_titik.empty:

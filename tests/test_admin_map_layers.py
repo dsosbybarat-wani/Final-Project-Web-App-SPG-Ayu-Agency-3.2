@@ -33,7 +33,7 @@ class AdminMapLayerTests(unittest.TestCase):
             {"layer_poligon_kecamatan", "layer_titik_supervisi"},
         )
 
-    def test_warkop_points_are_not_limited_to_scheduled_sectors(self):
+    def test_warkop_points_only_show_in_scheduled_sectors(self):
         points = pd.DataFrame(
             {
                 "Nama": ["Warkop A", "Warkop B"],
@@ -41,16 +41,34 @@ class AdminMapLayerTests(unittest.TestCase):
             }
         )
 
+        visible = reportspg._filter_warkop_map_points(points, ["Cerme"])
+
+        self.assertEqual(visible["Nama"].tolist(), ["Warkop A"])
+
+    def test_no_scheduled_sectors_means_no_warkop_points(self):
+        points = pd.DataFrame(
+            {
+                "Nama": ["Warkop A"],
+                "Sektor": ["Cerme"],
+            }
+        )
+
         visible = reportspg._filter_warkop_map_points(points, [])
 
-        self.assertEqual(visible["Nama"].tolist(), ["Warkop A", "Warkop B"])
+        self.assertTrue(visible.empty)
 
-    def test_district_filter_includes_warkop_sectors_without_schedule(self):
-        points = pd.DataFrame({"Sektor": ["Cerme", "Duduksampeyan"]})
+    def test_selected_district_limits_schedule_sectors(self):
+        slots = [
+            {"team": "Team A", "kecamatan": "Dukuh Pakis"},
+            {"team": "Team A", "kecamatan": "Sukomanunggal"},
+        ]
 
-        districts = reportspg._map_district_options([], points)
+        selected = reportspg._filter_schedule_slots_by_district(
+            slots,
+            "Dukuh Pakis",
+        )
 
-        self.assertEqual(districts, ["Cerme", "Duduksampeyan"])
+        self.assertEqual([slot["kecamatan"] for slot in selected], ["Dukuh Pakis"])
 
     def test_supervisi_points_use_saved_coordinates_without_master_match(self):
         records = pd.DataFrame(
