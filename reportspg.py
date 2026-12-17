@@ -5764,7 +5764,7 @@ def _filter_warkop_map_points(
         if str(sector).strip()
     }
     if not selected_sector_keys:
-        return df_warkop.iloc[0:0].copy()
+        return df_warkop.copy()
 
     sectors = df_warkop.get(
         "Sektor",
@@ -5860,7 +5860,18 @@ def _prepare_supervisi_lock_map_points(
                 warkop_name = str(row.get("Warkop_LKK") or "").strip()
                 warkop_key = " ".join(warkop_name.split()).casefold()
                 matched = warkop_lookup.get(warkop_key)
-                if not matched:
+                latitude = _normalize_map_coordinate(
+                    row.get("Latitude"), "latitude"
+                )
+                longitude = _normalize_map_coordinate(
+                    row.get("Longitude"), "longitude"
+                )
+                if (
+                    not math.isfinite(latitude)
+                    or not math.isfinite(longitude)
+                ) and matched:
+                    latitude, longitude = matched
+                if not math.isfinite(latitude) or not math.isfinite(longitude):
                     continue
                 history_entries.append(
                     {
@@ -5872,8 +5883,8 @@ def _prepare_supervisi_lock_map_points(
                         "alamat": str(row.get("Alamat_Warkop") or "").strip(),
                         "tanggal": str(row.get("Waktu") or "")[:10],
                         "locked_at": str(row.get("Waktu") or "").strip(),
-                        "latitude": matched[0],
-                        "longitude": matched[1],
+                        "latitude": latitude,
+                        "longitude": longitude,
                     }
                 )
 
@@ -6005,60 +6016,6 @@ def _filter_map_points_by_date(
     return dataframe.loc[date_keys.eq(selected_date)].copy()
 
 
-def _filter_map_points_by_schedule(
-    dataframe: pd.DataFrame,
-    scheduled_slots: list[dict],
-) -> pd.DataFrame:
-    if dataframe.empty:
-        return dataframe.copy()
-    if not scheduled_slots:
-        return dataframe.iloc[0:0].copy()
-
-    team_matches = {}
-    location_matches = set()
-    for slot in scheduled_slots:
-        team = str(slot.get("team") or "").strip()
-        district = str(slot.get("kecamatan") or "").strip()
-        city = str(slot.get("kota") or "").strip()
-        if team:
-            team_matches.setdefault(team.casefold(), team)
-        if district:
-            location_matches.add(_normalize_district_key(district))
-        if city and district:
-            location_matches.add(
-                f"{_normalize_district_key(city)}|{_normalize_district_key(district)}"
-            )
-
-    mask = pd.Series(False, index=dataframe.index)
-    team_column = "Promotor" if "Promotor" in dataframe.columns else (
-        "Nama_SPG" if "Nama_SPG" in dataframe.columns else None
-    )
-    district_column = "Kecamatan" if "Kecamatan" in dataframe.columns else None
-    city_column = "Kota_Kab" if "Kota_Kab" in dataframe.columns else None
-
-    for index, row in dataframe.iterrows():
-        team = str(row.get(team_column, "") or "").strip() if team_column else ""
-        district = str(row.get(district_column, "") or "").strip() if district_column else ""
-        city = str(row.get(city_column, "") or "").strip() if city_column else ""
-
-        team_scheduled = any(
-            _is_same_team_reference(team, scheduled_team)
-            for scheduled_team in team_matches.values()
-        )
-        district_key = _normalize_district_key(district)
-        city_key = _normalize_district_key(city)
-        district_scheduled = not district or district_key in location_matches
-        city_district_scheduled = (
-            not city
-            or not district
-            or f"{city_key}|{district_key}" in location_matches
-        )
-        if team_scheduled and district_scheduled and city_district_scheduled:
-            mask.at[index] = True
-
-    return dataframe.loc[mask].copy()
-
-
 def _scheduled_district_names(scheduled_slots: list[dict]) -> list[str]:
     districts = {}
     for slot in scheduled_slots:
@@ -6070,18 +6027,20 @@ def _scheduled_district_names(scheduled_slots: list[dict]) -> list[str]:
     return sorted(districts.values(), key=str.casefold)
 
 
-def _filter_schedule_slots_by_district(
+def _map_district_options(
     scheduled_slots: list[dict],
-    selected_district: str,
-) -> list[dict]:
-    if selected_district == "Semua Kecamatan/Sektor":
-        return list(scheduled_slots)
-    selected_key = _normalize_district_key(selected_district)
-    return [
-        slot
-        for slot in scheduled_slots
-        if _normalize_district_key(slot.get("kecamatan")) == selected_key
-    ]
+    df_warkop: pd.DataFrame,
+) -> list[str]:
+    districts = {
+        _normalize_district_key(name): name
+        for name in _scheduled_district_names(scheduled_slots)
+    }
+    if isinstance(df_warkop, pd.DataFrame) and "Sektor" in df_warkop.columns:
+        for value in df_warkop["Sektor"].dropna().astype(str):
+            district = _canonical_district_name(value.strip())
+            if district:
+                districts.setdefault(_normalize_district_key(district), district)
+    return sorted(districts.values(), key=str.casefold)
 
 
 def _filter_map_points_by_district(
@@ -6298,7 +6257,10 @@ def render_admin_map():
         )
         scheduled_slots = get_scheduled_slots_for_date(None)
 
-    district_options = _scheduled_district_names(scheduled_slots)
+    district_options = _map_district_options(
+        scheduled_slots,
+        df_warkop_supervisi_lookup,
+    )
     all_districts_label = "Semua Kecamatan/Sektor"
     district_filter_options = [all_districts_label, *district_options]
     district_filter_key = "peta_filter_kecamatan_geojson"
@@ -6308,24 +6270,12 @@ def render_admin_map():
         "Filter Kecamatan/Sektor",
         district_filter_options,
         key=district_filter_key,
-        help="Pilihan kecamatan/sektor mengikuti jadwal pada tanggal dan team yang dipilih.",
+        help="Pilihan mencakup sektor jadwal dan master Warkop. Filter ini membatasi titik yang tampil di peta.",
     )
-    scheduled_slots = _filter_schedule_slots_by_district(
-        scheduled_slots,
-        pilih_kecamatan,
-    )
-    kecamatan_peta_terpilih = _scheduled_district_names(scheduled_slots)
-
-    if pilih_tgl != "Semua Tanggal":
-        df_filtered_map = _filter_map_points_by_schedule(
-            df_filtered_map,
-            scheduled_slots,
-        )
-        df_supervisi_map = _filter_map_points_by_schedule(
-            df_supervisi_map,
-            scheduled_slots,
-        )
-    elif pilih_kecamatan != all_districts_label:
+    if pilih_kecamatan == all_districts_label:
+        kecamatan_peta_terpilih = _scheduled_district_names(scheduled_slots)
+    else:
+        kecamatan_peta_terpilih = [_canonical_district_name(pilih_kecamatan)]
         df_filtered_map = _filter_map_points_by_district(
             df_filtered_map,
             pilih_kecamatan,
@@ -6373,8 +6323,7 @@ def render_admin_map():
         )
 
     # ============================================================
-    # LAYER TITIK WARKOP PUTIH (data disiapkan di sini,
-    # layer-nya ditambahkan PALING AKHIR agar di atas orange)
+    # LAYER MASTER TITIK WARKOP (tidak dibatasi oleh jadwal team/tanggal)
     # ============================================================
     df_warkop_titik = _load_warkop_titik_cached(
         WARKOP_GEOJSON_FILE,
@@ -6384,7 +6333,7 @@ def render_admin_map():
 
     df_warkop_titik = _filter_warkop_map_points(
         df_warkop_titik,
-        kecamatan_peta_terpilih,
+        [] if pilih_kecamatan == all_districts_label else [pilih_kecamatan],
     )
 
     if not df_warkop_titik.empty:
@@ -6435,11 +6384,19 @@ def render_admin_map():
 
     if not df_warkop_titik.empty:
         st.caption(
-            f"⚪ Menampilkan {len(df_warkop_titik)} titik warkop sesuai polygon sektor / kecamatan."
+            f"🟡 Menampilkan {len(df_warkop_titik)} titik Warkop dari master."
         )
     else:
         st.caption(
             "ℹ️ Tidak ada titik warkop yang bisa ditampilkan (cek file Excel / filter kecamatan)."
+        )
+    if not df_supervisi_map.empty:
+        st.caption(
+            f"🔵 Menampilkan {len(df_supervisi_map)} titik Supervisi sesuai filter."
+        )
+    else:
+        st.caption(
+            "ℹ️ Tidak ada titik Supervisi dengan koordinat pada filter ini."
         )
 
     # ============================================================
@@ -6588,14 +6545,14 @@ def render_admin_map():
                     id="layer_titik_warkop",
                     data=df_warkop_titik.to_dict(orient="records"),
                     get_position=["Longitude", "Latitude"],
-                    get_fill_color=[255, 255, 255, 255],
-                    get_line_color=[30, 30, 30, 255],
+                    get_fill_color=[250, 204, 21, 255],
+                    get_line_color=[15, 23, 42, 255],
                     stroked=True,
                     filled=True,
-                    line_width_min_pixels=1,
-                    get_radius=30,
-                    radius_min_pixels=6,
-                    radius_max_pixels=14,
+                    line_width_min_pixels=2,
+                    get_radius=45,
+                    radius_min_pixels=7,
+                    radius_max_pixels=16,
                     pickable=True,
                     auto_highlight=True,
                 )
@@ -6621,14 +6578,14 @@ def render_admin_map():
                 id="layer_titik_warkop",
                 data=df_warkop_titik.to_dict(orient="records"),
                 get_position=["Longitude", "Latitude"],
-                get_fill_color=[255, 255, 255, 255],
-                get_line_color=[30, 30, 30, 255],
+                get_fill_color=[250, 204, 21, 255],
+                get_line_color=[15, 23, 42, 255],
                 stroked=True,
                 filled=True,
-                line_width_min_pixels=1,
-                get_radius=30,
+                line_width_min_pixels=2,
+                get_radius=45,
                 radius_min_pixels=4,
-                radius_max_pixels=14,
+                radius_max_pixels=16,
                 pickable=True,
                 auto_highlight=True,
             )
@@ -6681,7 +6638,7 @@ def render_admin_map():
         )
         st.caption(
             "🔹 Titik Supervisi berwarna cyan • Titik kunjungan SPG mengikuti palet warna • "
-            "Titik master Warkop berwarna putih."
+            "Titik master Warkop berwarna kuning."
         )
 
         deck_tooltip = {
