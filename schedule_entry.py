@@ -766,7 +766,66 @@ def load_schedule():
     return flat_schedule[0] if flat_schedule else frame
 
 
+def past_schedule_changes(frame, details) -> list[str]:
+    """Tanggal lampau (sebelum hari ini WIB) yang akan berubah bila disimpan."""
+    today = _today_wib()
+
+    def past(schedule_frame, schedule_details):
+        flat = _flat_schedule_as_matrix(schedule_frame)
+        if flat:
+            schedule_frame = flat[0]
+        return {
+            key: _schedule_assignment_signature(item)
+            for key, item in schedule_assignments_snapshot(schedule_frame, schedule_details).items()
+            if parse_schedule_date(item["tanggal"]) < today
+        }
+
+    current_details = load_details()
+    before = past(load_schedule(), current_details)
+    after = past(
+        load_schedule() if frame is None else frame,
+        current_details if details is None else details,
+    )
+    return sorted(
+        schedule_date_label(key.split(" ")[0])
+        for key in set(before) | set(after)
+        if before.get(key) != after.get(key)
+    )
+
+
+def _past_schedule_is_safe(frame, details) -> bool:
+    changed = past_schedule_changes(frame, details)
+    if changed:
+        st.error(
+            "Jadwal yang sudah lewat terkunci dan tidak bisa diubah: "
+            + ", ".join(dict.fromkeys(changed))
+        )
+        return False
+    return True
+
+
+def freeze_past_schedule_details() -> int:
+    """Simpan detail (termasuk brand) jadwal lampau agar tidak ikut master yang berubah."""
+    stored = read_json(SCHEDULE_DETAIL_FILE, {})
+    if not isinstance(stored, dict):
+        return 0
+    today = _today_wib()
+    missing = {}
+    for key, record in load_details().items():
+        if not isinstance(record, dict):
+            continue
+        work_date = parse_schedule_date(str(key).split("|")[0].split(" ")[0])
+        if work_date and work_date < today and stored.get(key) != record:
+            missing[key] = record
+    if missing:
+        write_json_atomic(SCHEDULE_DETAIL_FILE, {**stored, **missing})
+        st.cache_data.clear()
+    return len(missing)
+
+
 def save_schedule(frame):
+    if not _past_schedule_is_safe(frame, None):
+        return False
     try:
         write_dataframe_atomic(frame, SCHEDULE_FILE)
     except Exception as exc:
@@ -816,6 +875,8 @@ def load_details():
 
 
 def save_details(details):
+    if not _past_schedule_is_safe(None, details):
+        return False
     try:
         write_json_atomic(SCHEDULE_DETAIL_FILE, details)
     except (OSError, TypeError, ValueError) as exc:
@@ -834,6 +895,8 @@ def save_schedule_with_details(frame, details):
     """
     import tempfile
     import threading
+    if not _past_schedule_is_safe(frame, details):
+        return False
     if not hasattr(save_schedule_with_details, "_lock"):
         save_schedule_with_details._lock = threading.RLock()
     with save_schedule_with_details._lock:
@@ -2122,6 +2185,15 @@ def store_assignment_details(details, dates, city, districts, team, vehicle, bra
     return details
 
 
+def _entry_widget_id(entry) -> str:
+    content = json.dumps(
+        [entry.get(k) for k in ("city", "district", "team", "spg_1", "spg_2", "supervisi", "vehicle", "brands")],
+        ensure_ascii=False, default=str,
+    )
+    digest = hashlib.sha256(content.encode("utf-8")).hexdigest()[:8]
+    return f"{entry['row']}_{entry['date_col']}_{digest}"
+
+
 def render_today_add_schedule_form(schedule, city_col, district_col, work_date, details):
     st.markdown("### ➕ Tambah Jadwal Mendadak Hari Ini")
     st.caption("Isi jadwal untuk sektor yang belum memiliki penugasan pada hari ini.")
@@ -2306,7 +2378,7 @@ def render_today_schedule_editor(
             f"{work_date.strftime('%d-%m-%Y')}."
         )
     for entry in entries:
-        entry_id = f"{entry['row']}_{entry['date_col']}"
+        entry_id = _entry_widget_id(entry)
         spg_caption = " & ".join(
             name for name in (entry["spg_1"], entry["spg_2"]) if name
         ) or "Belum diatur"
@@ -2540,7 +2612,7 @@ def render_schedule_entry():
         st.caption("Data team, personel SPG/Supervisi, merek rokok, dan kendaraan tersimpan otomatis.")
         col_date, col_city, col_team = st.columns(3)
         with col_date:
-            work_date = st.date_input("Tanggal kerja", value=_today_wib(), key="new_workday_date", format="DD-MM-YYYY")
+            work_date = st.date_input("Tanggal kerja", value=_today_wib(), min_value=_today_wib(), key="new_workday_date", format="DD-MM-YYYY")
         with col_city:
             city = st.selectbox("Kota / Kabupaten", CITIES, key="new_workday_city")
         with col_team:
@@ -2672,7 +2744,7 @@ def render_schedule_entry():
             st.markdown(f"**{len(visible_entries)} jadwal aktif**")
 
             for entry in visible_entries:
-                entry_id = f"{entry['row']}_{entry['date_col']}"
+                entry_id = _entry_widget_id(entry)
                 team_widget_key = f"team_{entry_id}_{entry['team']}"
                 vehicle_widget_key = f"vehicle_{entry_id}_{entry['vehicle']}"
                 spg_caption = " & ".join([x for x in [entry["spg_1"], entry["spg_2"]] if x]) or "Belum diatur"
@@ -2692,10 +2764,13 @@ def render_schedule_entry():
                         f"SPG 1: {entry['spg_1'] or '-'} · SPG 2: {entry['spg_2'] or '-'} · "
                         f"Plat: {entry['vehicle'] or '-'}"
                     )
+                    if entry["date"] < _today_wib():
+                        st.info("🔒 Jadwal sudah selesai dan tidak bisa diubah.")
+                        continue
                     with st.form(f"edit_schedule_{entry_id}"):
                         col_date_edit, col_city_edit = st.columns(2)
                         with col_date_edit:
-                            edited_date = st.date_input("Tanggal kerja", value=entry["date"], key=f"date_{entry_id}", format="DD-MM-YYYY")
+                            edited_date = st.date_input("Tanggal kerja", value=entry["date"], min_value=_today_wib(), key=f"date_{entry_id}", format="DD-MM-YYYY")
                         with col_city_edit:
                             city_index = CITIES.index(entry["city"]) if entry["city"] in CITIES else 0
                             edited_city = st.selectbox("Kota / Kabupaten", CITIES, index=city_index, key=f"city_{entry_id}")

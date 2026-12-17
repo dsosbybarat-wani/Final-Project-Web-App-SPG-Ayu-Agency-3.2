@@ -124,6 +124,7 @@ GEOJSON_INDEX_FILE = os.path.join("geojson_by_kecamatan", "_index.json")
 GEO_TAG_REQUIRE_POLYGON = "require_polygon"
 GEO_TAG_ALLOW_OUTSIDE = "allow_outside"
 MASTER_BUMO_FILE = "Master_BUMO.xlsx"
+EVENT_DATA_FILE = "data_event.json"
 BUMO_MANUAL_SENTINEL = "➕ Lainnya (Ketik Manual)"
 RESTORE_BOOT_FLAG_FILE = ".supabase_boot_restored.flag"
 
@@ -511,7 +512,8 @@ def _parse_waktu_datetime(value):
     if text.casefold().endswith("(wib)"):
         text = text[:-5].strip()
 
-    parsed = pd.to_datetime(text, errors="coerce")
+    day_first = bool(re.match(r"^\d{1,2}[-/]\d{1,2}[-/]\d{4}", text))
+    parsed = pd.to_datetime(text, errors="coerce", dayfirst=day_first)
     if pd.isna(parsed):
         return pd.NaT
     if getattr(parsed, "tzinfo", None) is not None:
@@ -539,7 +541,11 @@ def _format_schedule_date(value) -> str:
     normalized = re.sub(r"\s*\(WIB\)\s*$", "", raw_value, flags=re.IGNORECASE)
     if not normalized:
         return ""
-    parsed = pd.to_datetime(normalized, errors="coerce")
+    # DD-MM-YYYY (format Excel jadwal) tidak boleh dibaca sebagai MM-DD-YYYY.
+    parsed = _schedule_entry.parse_schedule_date(normalized)
+    if parsed is None:
+        iso = re.match(r"^\d{4}[-/]\d{1,2}[-/]\d{1,2}", normalized)
+        parsed = pd.to_datetime(normalized, errors="coerce", dayfirst=not iso)
     if pd.isna(parsed):
         raise ValueError(f"Format tanggal jadwal tidak valid: {value!r}")
     return parsed.strftime("%Y-%m-%d")
@@ -1435,6 +1441,8 @@ def load_supabase_backup_data(include_warkop_data: bool = True):
 
     snapshot = {
         "backup_version": 1,
+        # Waktu data dibaca; dipakai untuk memutar ulang transaksi yang lebih baru.
+        "captured_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "datasets": datasets,
         "master_data": {
             "nama_spg": load_master_spgs(),
@@ -1457,6 +1465,7 @@ def load_supabase_backup_data(include_warkop_data: bool = True):
             "titik_lkk_aktif": _read_json_safe(LOCKED_LKK_POINT_FILE),
             "master_bumo": master_bumo,
             "geojson_index": _read_json_safe(GEOJSON_INDEX_FILE),
+            "data_event": _read_json_safe(EVENT_DATA_FILE),
         },
     }
     if include_warkop_data:
@@ -1740,13 +1749,70 @@ def post_supabase_backup(snapshot):
     response.raise_for_status()
 
 
-def trigger_auto_supabase_backup(reason):
+_LAST_BACKUP_SIGNATURE_KEY = "AYU_LAST_BACKUP_SIGNATURE"
+
+
+def _backup_file_signature() -> str:
+    """Sidik jari semua file yang ikut di-backup (untuk mendeteksi perubahan)."""
+    paths = (
+        DB_FILE, DB_SUPERVISI_KONTAK_FILE, JADWAL_SPG_FILE, SCHEDULE_DETAIL_FILE,
+        SCHEDULE_AUDIT_FILE, MASTER_LOKASI_FILE, WARKOP_VISIT_STATUS_FILE,
+        MASTER_BUMO_FILE, EVENT_DATA_FILE, MASTER_SPG_FILE, MASTER_SPG_PHOTOS_FILE,
+        SPG_OF_MONTH_FILE, MASTER_SUPERVISI_FILE, MASTER_TEAM_NAME_FILE,
+        MASTER_TEAM_BRAND_FILE, MASTER_BRAND_FILE, MASTER_TARGET_FILE,
+        MASTER_HARGA_FILE, MASTER_FEE_FILE, MASTER_MANAGEMENT_FEE_FILE,
+        MASTER_PLAT_FILE, MASTER_AKSES_FILE, GEO_TAG_SETTINGS_FILE,
+        STOK_SUPERVISI_FILE, LOCKED_LKK_POINT_FILE, GEOJSON_INDEX_FILE,
+    )
+    parts = []
+    for path in paths:
+        try:
+            info = os.stat(path)
+        except OSError:
+            continue
+        parts.append(f"{path}:{info.st_mtime_ns}:{info.st_size}")
+    return "|".join(parts)
+
+
+def _auto_backup_blocked() -> bool:
+    """True bila pemulihan awal gagal: data lokal mungkin masih versi lama dari repo."""
     try:
-        post_supabase_backup(load_supabase_backup_data(include_warkop_data=False))
+        status = json.loads(os.environ.get(_AUTO_RESTORE_ENV_KEY) or "{}").get("status")
+    except (TypeError, ValueError, AttributeError):
+        return False
+    return status in {"error", "skipped", "running"}
+
+
+def _post_full_backup() -> None:
+    signature = _backup_file_signature()
+    post_supabase_backup(load_supabase_backup_data())
+    os.environ[_LAST_BACKUP_SIGNATURE_KEY] = signature
+
+
+def trigger_auto_supabase_backup(reason):
+    if _auto_backup_blocked():
+        st.warning(
+            f"Auto-backup ({reason}) ditahan karena data belum dipulihkan dari Supabase. "
+            "Pulihkan data di menu Backup lebih dulu agar backup yang baik tidak tertimpa."
+        )
+        return False
+    try:
+        _post_full_backup()
     except (OSError, RuntimeError, TypeError, ValueError, requests.RequestException) as exc:
         st.warning(f"Auto-backup Supabase ({reason}) tertunda: {exc}")
         return False
     return True
+
+
+def backup_if_files_changed() -> None:
+    """Backup perubahan admin yang belum ikut ter-backup (edit/hapus/upload data)."""
+    if not st.session_state.get("admin_logged_in"):
+        return
+    last = os.environ.get(_LAST_BACKUP_SIGNATURE_KEY)
+    if last is None:
+        os.environ[_LAST_BACKUP_SIGNATURE_KEY] = _backup_file_signature()
+    elif last != _backup_file_signature():
+        trigger_auto_supabase_backup("Perubahan data")
 
 
 _schedule_entry.set_schedule_backup_callback(trigger_auto_supabase_backup)
@@ -1880,6 +1946,30 @@ def restore_files_with_rollback(file_contents):
                     os.remove(temp_path)
 
 
+def repair_swapped_schedule_dates(frame: pd.DataFrame, details) -> pd.DataFrame:
+    """Backup lama menukar tanggal/bulan jadwal; kembalikan memakai jadwal_detail."""
+    columns = {str(c).strip().casefold(): c for c in frame.columns}
+    needed = [columns.get(n) for n in ("tanggal", "kota", "sektor", "nama team")]
+    if not isinstance(details, dict) or any(c is None for c in needed):
+        return frame
+    date_col, city_col, district_col, team_col = needed
+    frame = frame.copy()
+
+    def matches(day, row):
+        key = _schedule_entry.assignment_key(day, row[city_col], row[district_col])
+        saved = details.get(key)
+        return isinstance(saved, dict) and str(saved.get("team", "")).strip().casefold() == str(row[team_col]).strip().casefold()
+
+    for index, row in frame.iterrows():
+        day = _schedule_entry.parse_schedule_date(row[date_col])
+        if day is None or day.day > 12 or day.day == day.month:
+            continue
+        swapped = date(day.year, day.day, day.month)
+        if not matches(day, row) and matches(swapped, row):
+            frame.at[index, date_col] = swapped.strftime("%Y-%m-%d")
+    return frame
+
+
 def restore_supabase_backup(snapshot, include_warkop_data: bool = True, skip_datasets=()):
     if not isinstance(snapshot, dict):
         raise RuntimeError("Format backup Supabase tidak valid.")
@@ -1921,6 +2011,7 @@ def restore_supabase_backup(snapshot, include_warkop_data: bool = True, skip_dat
         "stok_supervisi": STOK_SUPERVISI_FILE,
         "titik_lkk_aktif": LOCKED_LKK_POINT_FILE,
         "geojson_index": GEOJSON_INDEX_FILE,
+        "data_event": EVENT_DATA_FILE,
     }
     if include_warkop_data:
         master_file_paths["status_warkop"] = WARKOP_VISIT_STATUS_FILE
@@ -1942,6 +2033,9 @@ def restore_supabase_backup(snapshot, include_warkop_data: bool = True, skip_dat
         if dataset_name in skip_datasets:
             continue
         rows = datasets.get(dataset_name)
+        # Backup lama belum memuat master Warkop: pertahankan file lokal.
+        if dataset_name == "master_warkop" and (not isinstance(rows, list) or len(rows) < 2):
+            continue
         if not isinstance(rows, list):
             raise RuntimeError(
                 f"Data `{dataset_name}` tidak ditemukan pada backup Supabase."
@@ -1955,6 +2049,8 @@ def restore_supabase_backup(snapshot, include_warkop_data: bool = True, skip_dat
                 if col not in dataframe.columns:
                     dataframe[col] = pd.NA
             dataframe = dataframe.reindex(columns=EXPECTED_COLUMNS)
+        if dataset_name == "jadwal_spg" and not snapshot.get("captured_at"):
+            dataframe = repair_swapped_schedule_dates(dataframe, master_data.get("jadwal_detail"))
         if file_type == "csv":
             file_contents[file_path] = dataframe.to_csv(index=False).encode("utf-8")
         else:
@@ -1999,6 +2095,53 @@ def restore_supabase_backup(snapshot, include_warkop_data: bool = True, skip_dat
 _AUTO_RESTORE_ENV_KEY = "AYU_AUTO_RESTORE_RESULT"
 
 
+def restore_newer_event_backup(snapshot_created_at: str) -> bool:
+    """Data Event punya tabel backup sendiri; pakai bila lebih baru dari snapshot."""
+    from event_mode import get_latest_event_backup
+    try:
+        event_backup = get_latest_event_backup()
+        newer = pd.Timestamp(event_backup.get("created_at")) > pd.Timestamp(snapshot_created_at)
+    except (RuntimeError, TypeError, ValueError):
+        return False
+    if newer:
+        write_json_atomic(EVENT_DATA_FILE, event_backup["data"])
+    return bool(newer)
+
+
+def list_supabase_backups(limit: int = 30) -> list[dict]:
+    supabase_url, supabase_key = get_supabase_config()
+    try:
+        response = requests.get(
+            f"{supabase_url}/rest/v1/app_backups",
+            params={"select": "id,created_at", "order": "created_at.desc", "limit": str(limit)},
+            headers={"apikey": supabase_key, "Authorization": f"Bearer {supabase_key}"},
+            timeout=(5, 20),
+        )
+        response.raise_for_status()
+        backups = response.json()
+    except (requests.RequestException, ValueError) as exc:
+        raise RuntimeError("Tidak dapat mengambil daftar backup dari Supabase.") from exc
+    return [item for item in backups if isinstance(item, dict)] if isinstance(backups, list) else []
+
+
+def get_supabase_backup_by_id(backup_id) -> dict:
+    supabase_url, supabase_key = get_supabase_config()
+    try:
+        response = requests.get(
+            f"{supabase_url}/rest/v1/app_backups",
+            params={"select": "id,created_at,data", "id": f"eq.{backup_id}", "limit": "1"},
+            headers={"apikey": supabase_key, "Authorization": f"Bearer {supabase_key}"},
+            timeout=(10, 120),
+        )
+        response.raise_for_status()
+        backups = response.json()
+    except (requests.RequestException, ValueError) as exc:
+        raise RuntimeError("Tidak dapat mengambil backup dari Supabase.") from exc
+    if not backups or not isinstance(backups[0].get("data"), dict):
+        raise RuntimeError("Backup yang dipilih tidak ditemukan atau tidak valid.")
+    return backups[0]
+
+
 def auto_restore_from_supabase_on_startup() -> dict:
     """Jalankan auto-restore tepat SEKALI per proses server.
 
@@ -2020,7 +2163,7 @@ def auto_restore_from_supabase_on_startup() -> dict:
     result = _auto_restore_from_supabase_impl()
     # Setelah snapshot master dipulihkan, putar ulang entry transaksi terbaru dari app_entries.
     try:
-        result["replay"] = replay_supabase_entries_into_local()
+        result["replay"] = replay_supabase_entries_into_local(result.get("captured_at"))
     except Exception as exc:
         result["replay_error"] = str(exc)
     os.environ[_AUTO_RESTORE_ENV_KEY] = json.dumps(result)
@@ -2036,22 +2179,6 @@ def _auto_restore_from_supabase_impl() -> dict:
 
         snapshot = _merge_startup_spg_names(snapshot)
 
-        # Jangan timpa data transaksi lokal dengan snapshot yang lebih lama:
-        # lewati dataset rekap jika file lokal sudah punya baris >= backup.
-        skip = set()
-        for name, path in (
-            ("rekap_laporan", DB_FILE),
-            ("rekap_supervisi", DB_SUPERVISI_KONTAK_FILE),
-        ):
-            try:
-                backup_rows = max(len(snapshot["datasets"].get(name) or []) - 1, 0)
-                if os.path.exists(path):
-                    local_rows = len(pd.read_csv(path, dtype=str))
-                    if local_rows >= backup_rows:
-                        skip.add(name)
-            except Exception:
-                pass
-
         # Lock titik LKK hari ini di file lokal lebih baru daripada backup: simpan lalu pulihkan.
         local_lock_bytes = None
         try:
@@ -2061,9 +2188,8 @@ def _auto_restore_from_supabase_impl() -> dict:
         except OSError:
             local_lock_bytes = None
 
-        restore_supabase_backup(
-            snapshot, include_warkop_data=False, skip_datasets=skip
-        )
+        restore_supabase_backup(snapshot)
+        restore_newer_event_backup(backup.get("created_at", ""))
         if local_lock_bytes:
             try:
                 with open(LOCKED_LKK_POINT_FILE, "wb") as lock_file:
@@ -2081,6 +2207,7 @@ def _auto_restore_from_supabase_impl() -> dict:
         return {
             "status": "restored",
             "created_at": backup.get("created_at", ""),
+            "captured_at": snapshot.get("captured_at") or backup.get("created_at", ""),
         }
     except Exception as exc:
         return {"status": "error", "message": str(exc)}
@@ -2288,7 +2415,7 @@ def _entry_dedupe_key(row: dict, key_columns) -> tuple:
     return tuple(values)
 
 
-def replay_supabase_entries_into_local() -> dict:
+def replay_supabase_entries_into_local(since: str | None = None) -> dict:
     """Gabungkan entry penjualan SPG & kontak supervisi dari tabel Supabase `app_entries`
     ke file CSV lokal (tanpa duplikat). Backup snapshot hanya dibuat saat master berubah,
     sehingga setelah server restart data transaksi terbaru hanya ada di `app_entries`.
@@ -2301,6 +2428,11 @@ def replay_supabase_entries_into_local() -> dict:
     page_size = 1000
     offset = 0
     entries = []
+    # Entry lama sudah ada di snapshot (atau sengaja dihapus admin): jangan dihidupkan lagi.
+    since_filter = {}
+    if since:
+        cutoff = pd.Timestamp(since) - pd.Timedelta(minutes=2)
+        since_filter = {"created_at": f"gte.{cutoff.isoformat()}"}
     while True:
         response = requests.get(
             f"{supabase_url}/rest/v1/app_entries",
@@ -2309,6 +2441,7 @@ def replay_supabase_entries_into_local() -> dict:
                 "order": "id.asc",
                 "limit": str(page_size),
                 "offset": str(offset),
+                **since_filter,
             },
             headers=headers,
             timeout=(10, 60),
@@ -8347,27 +8480,8 @@ def _render_today_team_sales(today: date) -> None:
 
 
 def watch_schedule_files_for_auto_backup() -> None:
-    """Pantau perubahan file jadwal lalu picu auto-backup secara aman."""
-    watched_files = [
-        path
-        for path in (JADWAL_SPG_FILE, SCHEDULE_DETAIL_FILE, SCHEDULE_AUDIT_FILE)
-        if path and os.path.exists(path)
-    ]
-    if not watched_files:
-        return
-
-    signature = "|".join(
-        f"{path}:{_file_mtime(path)}:{os.path.getsize(path)}"
-        for path in watched_files
-    )
-    last_signature = st.session_state.get("_schedule_autobackup_sig")
-    if signature != last_signature:
-        st.session_state["_schedule_autobackup_sig"] = signature
-        try:
-            if "trigger_auto_supabase_backup" in globals():
-                trigger_auto_supabase_backup("Jadwal SPG")
-        except Exception as exc:
-            st.warning(f"Auto-backup jadwal tertunda: {exc}")
+    """Backup hanya bila ada perubahan yang belum tersimpan di Supabase."""
+    backup_if_files_changed()
 
 
 def render_admin_today_schedule():
@@ -9725,7 +9839,7 @@ def _backup_restore_preview(source: str, payload: dict) -> pd.DataFrame:
             raise RuntimeError("Struktur data backup tidak lengkap.")
         required_datasets = set(dataset_labels)
         if source == "Supabase":
-            required_datasets.discard("master_warkop")
+            required_datasets.discard("master_warkop")  # backup lama belum memuatnya
         required_masters = {
             "nama_spg",
             "nama_team",
@@ -9752,13 +9866,14 @@ def _backup_restore_preview(source: str, payload: dict) -> pd.DataFrame:
     preview_rows = []
     dataset_frames = {}
     for dataset_name, label in dataset_labels.items():
-        if source == "Supabase" and dataset_name == "master_warkop":
+        if (source == "Supabase" and dataset_name == "master_warkop"
+                and len(datasets.get(dataset_name) or []) < 2):
             dataset_frames[dataset_name] = pd.DataFrame()
             preview_rows.append(
                 {
                     "Data": label,
                     "Baris/item": 0,
-                    "Tindakan": "Dikecualikan; data lokal dipertahankan",
+                    "Tindakan": "Tidak ada di backup lama; data lokal dipertahankan",
                 }
             )
             continue
@@ -9933,8 +10048,8 @@ def render_google_sheet_backup_controls():
     pending_restore_key = "admin_pending_data_restore"
     with st.expander("☁️ Backup & Load Data", expanded=True):
         st.caption(
-            "Google Sheets mencadangkan snapshot lengkap. Backup/restore Supabase "
-            "tidak menyertakan master Warkop/LKK atau status kunjungan."
+            "Backup Supabase dan Google Sheets mencadangkan seluruh data aplikasi, "
+            "termasuk master Warkop/LKK, status kunjungan, dan Data Event (Supabase)."
         )
 
         try:
@@ -9969,6 +10084,22 @@ def render_google_sheet_backup_controls():
                 width="stretch",
                 key="backup_supabase",
             )
+        try:
+            backup_choices = {
+                item["id"]: _format_waktu_wib(
+                    pd.Timestamp(item["created_at"]).tz_convert("Asia/Jakarta").tz_localize(None)
+                )
+                for item in list_supabase_backups()
+            }
+        except (RuntimeError, KeyError, TypeError, ValueError) as exc:
+            backup_choices = {}
+            st.caption(f"Daftar backup Supabase belum tersedia: {exc}")
+        selected_backup_id = st.selectbox(
+            "Versi backup Supabase yang akan dimuat (terbaru paling atas)",
+            options=list(backup_choices),
+            format_func=lambda value: backup_choices.get(value, str(value)),
+            key="supabase_backup_version",
+        )
         col_load_gs, col_load_supabase = st.columns(2)
         with col_load_gs:
             btn_load_gs = st.button(
@@ -10004,8 +10135,8 @@ def render_google_sheet_backup_controls():
         if btn_backup_supabase:
             try:
                 with st.spinner("Mem-backup data ke Supabase..."):
-                    snapshot = load_supabase_backup_data(include_warkop_data=False)
-                    post_supabase_backup(snapshot)
+                    _post_full_backup()
+                    os.environ[_AUTO_RESTORE_ENV_KEY] = json.dumps({"status": "restored"})
                     st.success("✅ Backup berhasil disimpan ke Supabase.")
             except Exception as e:
                 st.error(f"Error backup Supabase: {e}")
@@ -10013,13 +10144,18 @@ def render_google_sheet_backup_controls():
         if btn_load_supabase:
             try:
                 with st.spinner("Memuat backup terbaru dari Supabase..."):
-                    backup = get_latest_supabase_backup()
+                    backup = (
+                        get_supabase_backup_by_id(selected_backup_id)
+                        if selected_backup_id is not None
+                        else get_latest_supabase_backup()
+                    )
                     snapshot = backup["data"]
                     _backup_restore_preview("Supabase", snapshot)
                     st.session_state[pending_restore_key] = {
                         "source": "Supabase",
                         "payload": snapshot,
                         "created_at": backup.get("created_at", ""),
+                        "is_latest": selected_backup_id in (None, next(iter(backup_choices), None)),
                     }
                     st.session_state["confirm_data_restore_understood"] = False
             except Exception as e:
@@ -10078,17 +10214,10 @@ def render_google_sheet_backup_controls():
                 st.markdown("#### Pratinjau pemulihan")
                 if is_full_backup_source:
                     created_at = pending_restore.get("created_at") or "tidak tersedia"
-                    if source == "Supabase":
-                        st.warning(
-                            f"Backup {source} ({created_at}) akan mengganti data yang "
-                            "dicadangkan; Master Warkop/LKK dan status kunjungan tidak "
-                            "disertakan dan akan tetap lokal."
-                        )
-                    else:
-                        st.warning(
-                            f"Backup {source} ({created_at}) akan mengganti data lokal, "
-                            "termasuk data master."
-                        )
+                    st.warning(
+                        f"Backup {source} ({created_at}) akan mengganti data lokal, "
+                        "termasuk data master dan jadwal."
+                    )
                 else:
                     st.warning(
                         "Dataset Google Sheet yang berisi data akan mengganti data lokal. "
@@ -10154,10 +10283,14 @@ def render_google_sheet_backup_controls():
                     try:
                         with st.spinner(f"Memulihkan data dari {source}..."):
                             if is_full_backup_source:
-                                restore_supabase_backup(
-                                    payload,
-                                    include_warkop_data=source == "Google Sheet (Full)",
-                                )
+                                restore_supabase_backup(payload)
+                                if source == "Supabase":
+                                    captured = payload.get("captured_at") or pending_restore.get("created_at")
+                                    # Versi terbaru: ikutkan Data Event yang lebih baru.
+                                    if pending_restore.get("is_latest"):
+                                        restore_newer_event_backup(pending_restore.get("created_at", ""))
+                                    replay_supabase_entries_into_local(captured)
+                                    os.environ[_AUTO_RESTORE_ENV_KEY] = json.dumps({"status": "restored"})
                             else:
                                 _restore_google_sheet_data(payload)
                     except Exception as e:
@@ -11177,9 +11310,21 @@ def render_rekapitulasi_penjualan_report(team_name: str, target_date_str: str, a
 # ENTRY POINT DAN ALUR UTAMA APLIKASI
 # ====================================================
 def run_app():
+    try:
+        _run_app_body()
+    finally:
+        # Juga berjalan saat st.rerun()/st.stop() setelah admin menyimpan.
+        backup_if_files_changed()
+
+
+def _run_app_body():
     # Terapkan tema dan jalankan pemulihan data saat aplikasi mulai.
     render_global_styles()
     restore_status = auto_restore_from_supabase_on_startup()
+    try:
+        _schedule_entry.freeze_past_schedule_details()
+    except (OSError, TypeError, ValueError) as exc:
+        st.warning(f"Detail jadwal lampau belum dapat dikunci: {exc}")
     if restore_status.get("status") == "error":
         st.warning(
             "Pemulihan data otomatis dari Supabase gagal. Data yang hanya tersimpan "

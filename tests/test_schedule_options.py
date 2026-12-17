@@ -34,6 +34,10 @@ class ScheduleOptionTests(unittest.TestCase):
         previous_callback = schedule_entry._schedule_backup_callback
         schedule_entry.set_schedule_backup_callback(backup_callback)
         try:
+            # Test ini hanya memeriksa pemicu backup, bukan kunci jadwal lampau.
+            lock_patch = patch("schedule_entry.past_schedule_changes", return_value=[])
+            lock_patch.start()
+            self.addCleanup(lock_patch.stop)
             with patch("schedule_entry.write_dataframe_atomic") as write_schedule:
                 self.assertTrue(schedule_entry.save_schedule(None))
                 write_schedule.assert_called_once()
