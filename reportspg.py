@@ -4455,9 +4455,12 @@ def render_admin_access():
         "Atur PIN login Supervisi dan SPG agar setiap peran/orang tidak saling masuk ke akun atau mengubah data milik rekan lain."
     )
     akses_cfg = load_master_akses()
+    # Gabungkan master personel dengan nama dari jadwal dan PIN lama.
+    # Nama baru di Master Supervisi langsung tersedia untuk pengaturan PIN.
     spv_list_known = sorted(
         set(
-            [s.get("supervisi", "") for s in get_scheduled_slots_for_date(None) if s.get("supervisi")]
+            load_master_supervisors()
+            + [s.get("supervisi", "") for s in get_scheduled_slots_for_date(None) if s.get("supervisi")]
             + list(akses_cfg.get("supervisi_pins", {}).keys())
         )
     )
