@@ -8138,6 +8138,7 @@ def render_admin_spg_sales_schedule_crosscheck() -> None:
     render_today_schedule_editor(
         date.fromisoformat(revision_date_key),
         show_add_form=False,
+        allow_historical_revision=True,
     )
 
 

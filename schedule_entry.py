@@ -887,7 +887,7 @@ def save_details(details):
 
 
 
-def save_schedule_with_details(frame, details):
+def save_schedule_with_details(frame, details, *, allow_historical_revision=False):
     """Save schedule and details together; restore originals on write failure.
 
     This protects against ordinary write errors, not abrupt power loss or
@@ -895,7 +895,7 @@ def save_schedule_with_details(frame, details):
     """
     import tempfile
     import threading
-    if not _past_schedule_is_safe(frame, details):
+    if not allow_historical_revision and not _past_schedule_is_safe(frame, details):
         return False
     if not hasattr(save_schedule_with_details, "_lock"):
         save_schedule_with_details._lock = threading.RLock()
@@ -2334,6 +2334,7 @@ def render_today_add_schedule_form(schedule, city_col, district_col, work_date, 
 def render_today_schedule_editor(
     work_date: date,
     show_add_form: bool = True,
+    allow_historical_revision: bool = False,
 ) -> None:
     schedule = load_schedule()
     city_col, district_col = find_meta_columns(schedule)
@@ -2467,7 +2468,38 @@ def render_today_schedule_editor(
                     "vehicle": entry["vehicle"],
                     "brands": list(edited_brands),
                 }
-                if save_schedule_with_details(schedule, details):
+                # The flat Excel workbook is authoritative. Update its matching
+                # personnel row too, otherwise load_details() would undo the edit.
+                workbook_to_save = schedule
+                if allow_historical_revision:
+                    raw_workbook = _read_schedule_workbook()
+                    column_map = {str(c).strip().casefold(): c for c in raw_workbook.columns}
+                    if FLAT_SCHEDULE_REQUIRED_COLS.issubset(column_map):
+                        date_field = column_map["tanggal"]
+                        city_field = column_map["kota"]
+                        district_field = column_map["sektor"]
+                        matches = [
+                            ix for ix, raw_row in raw_workbook.iterrows()
+                            if parse_schedule_date(raw_row.get(date_field)) == work_date
+                            and clean_str_cell(raw_row.get(city_field)).casefold() == entry["city"].casefold()
+                            and clean_str_cell(raw_row.get(district_field)).casefold() == entry["district"].casefold()
+                        ]
+                        if len(matches) != 1:
+                            st.error("Revisi dibatalkan: baris Excel tidak unik atau tidak ditemukan.")
+                            continue
+                        workbook_to_save = raw_workbook.copy()
+                        ix = matches[0]
+                        for field, value in (
+                            ("nama team", edited_team),
+                            ("nama spg 1", edited_spg1),
+                            ("nama spg 2", edited_spg2),
+                            ("nama supervisi", edited_supervisi),
+                        ):
+                            workbook_to_save.at[ix, column_map[field]] = value
+                if save_schedule_with_details(
+                    workbook_to_save, details,
+                    allow_historical_revision=allow_historical_revision,
+                ):
                     _record_schedule_audit_safely(
                         audit_before,
                         schedule_assignments_snapshot(schedule, details),
