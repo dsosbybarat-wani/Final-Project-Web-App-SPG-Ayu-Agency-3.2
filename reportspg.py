@@ -15494,63 +15494,35 @@ def _lkk_render_apply_correction(report, history):
             st.rerun()
 
 
-def _lkk_light_map_html(points, user_pos):
-    """Peta raster Leaflet: ringan di HP, ketukan titik tidak memuat ulang aplikasi."""
-    data = json.dumps({"points": points, "me": user_pos}, ensure_ascii=False).replace("<", "\\u003c")
-    return """<!DOCTYPE html><html><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
-<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
-<style>body{margin:0;font-family:sans-serif}#map{height:240px;border-radius:8px}
-#info{padding:8px 2px}#info b{display:block;margin-bottom:8px}
-#info a{display:inline-block;width:47%;margin-right:2%;padding:10px 0;text-align:center;
-border:1px solid #bbb;border-radius:8px;text-decoration:none;color:#222;font-size:14px}</style></head>
-<body><div id="map"></div><div id="info">Ketuk titik untuk navigasi.</div>
-<script>
-var D = __DATA__;
-var info = document.getElementById("info");
-if (!window.L) {
-  info.textContent = "Peta gagal dimuat. Periksa koneksi internet.";
-} else {
-  var map = L.map("map", {preferCanvas: true, zoomAnimation: false, fadeAnimation: false, markerZoomAnimation: false});
-  L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png",
-    {maxZoom: 19, updateWhenIdle: true, keepBuffer: 1, referrerPolicy: "strict-origin-when-cross-origin",
-     attribution: "&copy; OpenStreetMap"}).addTo(map);
-  function link(label, url) {
-    var a = document.createElement("a");
-    a.textContent = label; a.href = url; a.target = "_blank"; a.rel = "noopener";
-    return a;
-  }
-  var chosen = null;
-  var bounds = D.points.map(function (p) {
-    var m = L.circleMarker([p.lat, p.lon], {radius: 10, color: "#fff", weight: 2,
-      fillColor: p.color || (p.status === "WAJIB" ? "#dc3c32" : "#286ee6"), fillOpacity: 1}).addTo(map);
-    m.on("click", function () {
-      if (chosen) { chosen.setStyle({color: "#fff", weight: 2}); }
-      chosen = m.setStyle({color: "#111", weight: 4});
-      var target = p.lat.toFixed(6) + "," + p.lon.toFixed(6);
-      var title = document.createElement("b");
-      title.textContent = "[" + p.status + "] " + p.nama;
-      info.textContent = "";
-      info.append(title,
-        link("\\ud83d\\udccd Lihat Lokasi", "https://www.google.com/maps/search/?api=1&query=" + target),
-        link("\\ud83e\\udded Petunjuk Arah", "https://www.google.com/maps/dir/?api=1&destination=" + target + "&travelmode=driving"));
-    });
-    return [p.lat, p.lon];
-  });
-  if (D.me) {
-    L.circleMarker(D.me, {radius: 7, color: "#fff", weight: 2, fillColor: "#14a046", fillOpacity: 1, interactive: false}).addTo(map);
-  }
-  map.fitBounds(bounds, {padding: [20, 20], maxZoom: 16});
-}
-</script></body></html>""".replace("__DATA__", data)
+def _lkk_points_map(points, user_pos, key):
+    """Peta terang pydeck; kembalikan titik yang diketuk (atau None)."""
+    import pydeck as pdk
+    rgb = {"WAJIB": [220, 60, 50], "BARU": [245, 158, 11], "PENGAJUAN LAIN": [147, 51, 234]}
+    data = [{**p, "color": rgb.get(p["status"], [40, 110, 230])} for p in points]
+    layers = [pdk.Layer("ScatterplotLayer", data, id="lkk_titik", get_position="[lon, lat]",
+                        get_fill_color="color", get_radius=20, radius_min_pixels=9, radius_max_pixels=12,
+                        stroked=True, get_line_color=[255, 255, 255], line_width_min_pixels=2, pickable=True)]
+    if user_pos:
+        layers.append(pdk.Layer("ScatterplotLayer", [{"lat": user_pos[0], "lon": user_pos[1]}], id="posisi_saya",
+                                get_position="[lon, lat]", get_fill_color=[20, 160, 70],
+                                get_radius=15, radius_min_pixels=6, radius_max_pixels=8))
+    lats, lons = [p["lat"] for p in data], [p["lon"] for p in data]
+    span = max(max(lats) - min(lats), max(lons) - min(lons))
+    zoom = 15 if span < 0.008 else 14 if span < 0.016 else 13 if span < 0.035 else 12 if span < 0.07 else 11
+    event = st.pydeck_chart(
+        pdk.Deck(layers=layers, map_style="light", tooltip={"text": "[{status}] {nama}"},
+                 initial_view_state=pdk.ViewState(latitude=(max(lats) + min(lats)) / 2,
+                                                  longitude=(max(lons) + min(lons)) / 2, zoom=zoom)),
+        on_select="rerun", selection_mode="single-object", key=key, height=360)
+    selection = getattr(event, "selection", None) or {}
+    picked = (selection.get("objects") or {}).get("lkk_titik") or []
+    return picked[0] if picked else None
 
 
 @st.fragment
 def render_lkk_scheduled_map(kota, kecamatan, df_master, status_map, user_lat, user_lon):
     """Peta semua Warkop/LKK di kecamatan terpilih; tersembunyi sampai tombol peta ditekan."""
     import math
-    import streamlit.components.v1 as components
 
     def toggle():
         st.session_state["lkk_map_show"] = not st.session_state.get("lkk_map_show", False)
@@ -15592,7 +15564,17 @@ def render_lkk_scheduled_map(kota, kecamatan, df_master, status_map, user_lat, u
 
     me = [user_lat, user_lon] if user_lat is not None and user_lon is not None else None
     st.caption(f"🔴 Wajib · 🔵 Opsi · 🟢 Posisi Anda. {len(points)} titik.")
-    components.html(_lkk_light_map_html(points, me), height=345)
+    point = _lkk_points_map(points, me, f"lkk_map_{district}")
+    if point:
+        st.markdown(f"**📍 [{point['status']}] {point['nama']}**")
+        target = f"{float(point['lat']):.6f},{float(point['lon']):.6f}"
+        left, right = st.columns(2)
+        left.link_button("📍 Lihat Lokasi", "https://www.google.com/maps/search/?api=1&query=" + target,
+                         use_container_width=True)
+        right.link_button("🧭 Petunjuk Arah", "https://www.google.com/maps/dir/?api=1&destination=" + target
+                          + "&travelmode=driving", use_container_width=True)
+    else:
+        st.caption("Ketuk titik untuk navigasi.")
     if missing:
         st.caption("Tanpa titik (koordinat kosong/ganda): " + ", ".join(missing))
 
@@ -15719,7 +15701,6 @@ def render_admin_lkk_mismatch():
 
 def render_admin_lkk_validation():
     """Cek pengajuan LKK baru terhadap titik sekitar, lalu setujui ke master."""
-    import streamlit.components.v1 as components
     if not st.session_state.get("admin_logged_in"):
         return
     flash = st.session_state.pop("lkk_new_flash", None)
@@ -15775,7 +15756,7 @@ def render_admin_lkk_validation():
                          "Kemiripan nama": f"{similarity:.0%}", "lat": p_lat, "lon": p_lon, "valid": valid})
     near.sort(key=lambda x: float("inf") if x["Jarak (m)"] is None else x["Jarak (m)"])
 
-    points = [{"nama": report["lkk_name"], "status": "BARU", "lat": lat, "lon": lon, "color": "#f59e0b"}]
+    points = [{"nama": report["lkk_name"], "status": "BARU", "lat": lat, "lon": lon}]
     points += [{"nama": f"{x['Nama']} ({x['Jarak (m)']} m)", "status": "MASTER", "lat": x["lat"], "lon": x["lon"]}
                for x in near if x["valid"]]
     for other in reports:
@@ -15783,9 +15764,9 @@ def render_admin_lkk_validation():
             o_lat, o_lon = float(other["gps_latitude"]), float(other["gps_longitude"])
             if _lkk_distance_m(lat, lon, o_lat, o_lon) <= radius:
                 points.append({"nama": other["lkk_name"], "status": "PENGAJUAN LAIN",
-                               "lat": o_lat, "lon": o_lon, "color": "#9333ea"})
+                               "lat": o_lat, "lon": o_lon})
     st.caption("🟠 Pengajuan ini · 🔵 Master · 🟣 Pengajuan lain. Ketuk titik untuk melihat nama.")
-    components.html(_lkk_light_map_html(points, None), height=345)
+    _lkk_points_map(points, None, f"lkk_new_map_{rid}_{radius}")
     if near:
         st.dataframe(pd.DataFrame(near).drop(columns=["lat", "lon", "valid"]), hide_index=True, width="stretch")
     else:
