@@ -6205,6 +6205,9 @@ def render_admin_map():
         "berdasarkan filter Team SPG, Nama SPG, dan Tanggal."
     )
 
+    with st.expander("📍 Validasi koordinat master (laporan Supervisi)", expanded=False):
+        render_admin_lkk_mismatch()
+
     with st.expander("Titik operasional sementara (Supabase)", expanded=False):
         try:
             temporary = _lkk_validation_request("lkk_operational_points", params={
@@ -13205,6 +13208,11 @@ def _run_app_body():
                     )
             elif map_name:
                 st.caption("Koordinat master Warkop/LKK belum tersedia atau ambigu; tautan Maps tidak ditampilkan.")
+            if map_name and not is_manual_lkk:
+                render_lkk_mismatch_report(
+                    st.session_state.get("kota_kab", ""), kecamatan_pilihan, map_name,
+                    map_lat, map_lon, user_lat if gps_available else None,
+                    user_lon if gps_available else None, akurasi_meter)
         # Simpan jumlah kontak tim setelah kegiatan penjualan di titik LKK.
         st.markdown("---")
         st.markdown(f"### 👀 Dashboard Monitoring & Entry Supervisi: {st.session_state['user_spg']} (Plat Mobil: {st.session_state['plat_mobil']})")
@@ -14936,6 +14944,8 @@ def _lkk_apply_approved_master(report, admin):
     """Apply approved coordinates with a persistent history state and retry safety."""
     if not st.session_state.get("admin_logged_in") or report.get("status") != "APPROVED":
         raise PermissionError("Laporan harus APPROVED dan sesi Admin valid")
+    if report.get("issue_type") != "NEW_LKK":
+        raise PermissionError("Hanya laporan LKK baru yang boleh diterapkan ke master")
     import math
     from datetime import datetime, timezone
     name, kec, kota = (str(report[x]).strip() for x in ("lkk_name", "kecamatan", "kota"))
@@ -15009,6 +15019,268 @@ def _lkk_apply_approved_master(report, admin):
     return "Koordinat master berhasil diterapkan dan diverifikasi"
 
 
+# --- Laporan titik Warkop/LKK yang tidak sesuai (tidak mengubah master maupun skor SPG) ---
+_LKK_OPEN_STATUS = ("PENDING", "IN_REVIEW", "NEED_EVIDENCE")
+_LKK_ISSUES = {
+    "WRONG_POINT": "Titik master salah lokasi",
+    "MOVED": "Warkop pindah",
+    "PERMANENTLY_CLOSED": "Warkop tutup permanen",
+    "WRONG_NAME_ADDRESS": "Nama/alamat tidak sesuai",
+    "OTHER": "Lainnya",
+}
+_LKK_REPORT_LABEL = {
+    "PENDING": "🟡 Menunggu", "IN_REVIEW": "🔎 Dalam pemeriksaan",
+    "NEED_EVIDENCE": "📎 Perlu bukti", "APPROVED": "✅ Laporan diterima",
+    "REJECTED": "❌ Laporan ditolak", "CLOSED": "Selesai",
+}
+_LKK_MASTER_LABEL = {
+    "UNVERIFIED": "⚪ Belum Diverifikasi", "NEEDS_REVIEW": "🟡 Perlu Pemeriksaan",
+    "VERIFIED": "🟢 Master Terverifikasi", "INCORRECT": "🔴 Master Salah",
+    "CORRECTED": "🔵 Sudah Diperbaiki",
+}
+
+
+def _lkk_master_key(kota, kecamatan, nama):
+    """ID tetap untuk LKK master (master Excel belum punya kolom ID)."""
+    import uuid
+    parts = [" ".join(str(v or "").strip().casefold().split()) for v in (kota, kecamatan, nama)]
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, "ayu-lkk|" + "|".join(parts)))
+
+
+def _lkk_wib(value):
+    ts = pd.to_datetime(value, utc=True, errors="coerce")
+    return "-" if pd.isna(ts) else ts.tz_convert("Asia/Jakarta").strftime("%d-%m-%Y %H:%M")
+
+
+def _lkk_latest_review(reports):
+    reviews = [v for r in reports for v in (r.get("lkk_validation_reviews") or [])]
+    if not reviews:
+        return None
+    return max(reviews, key=lambda v: pd.to_datetime(v.get("reviewed_at"), utc=True))
+
+
+def render_lkk_mismatch_report(kota, kecamatan, nama, master_lat, master_lon,
+                               user_lat, user_lon, accuracy):
+    import math
+    if not _lkk_supervisor_authorized():
+        return
+    lkk_id = _lkk_master_key(kota, kecamatan, nama)
+    team = str(st.session_state.get("user_spg", ""))
+    supervisor = str(st.session_state.get("nama_supervisi_aktif", ""))
+    try:
+        existing = _lkk_validation_request("lkk_validation_reports", params={
+            "select": "status,lkk_validation_reviews(master_validation_status,reviewed_at)",
+            "lkk_id": "eq." + lkk_id, "issue_type": "neq.NEW_LKK"})
+    except Exception:
+        st.caption("Status validasi belum dapat dimuat. Kegiatan tetap bisa dilanjutkan.")
+        return
+
+    active = any(r.get("status") in _LKK_OPEN_STATUS for r in existing)
+    latest = _lkk_latest_review(existing)
+    master_status = "NEEDS_REVIEW" if active else (
+        latest["master_validation_status"] if latest else "UNVERIFIED")
+    st.markdown(f"**Status koordinat:** {_LKK_MASTER_LABEL.get(master_status, master_status)}")
+
+    flash = st.session_state.pop("lkk_report_flash", None)
+    if flash:
+        st.success(flash)
+
+    valid = lambda v: v is not None and math.isfinite(float(v))
+    has_master = valid(master_lat) and valid(master_lon) and (float(master_lat), float(master_lon)) != (0.0, 0.0)
+
+    with st.expander("🚩 Laporkan Ketidaksesuaian Titik", expanded=False):
+        if active:
+            st.warning("Warkop ini sudah memiliki laporan validasi aktif.")
+        elif not (valid(user_lat) and valid(user_lon)):
+            st.info("GPS belum tersedia. Izinkan akses lokasi, lalu muat ulang halaman.")
+        elif not accuracy or accuracy > 100:
+            st.warning(f"Akurasi GPS belum memadai ({accuracy or 0:.0f} m, maksimal 100 m). "
+                       "Pindah ke area terbuka, lalu muat ulang halaman.")
+        else:
+            distance = (_lkk_distance_m(user_lat, user_lon, master_lat, master_lon)
+                        if has_master else None)
+            st.write(f"**Warkop:** {nama}  \n**Kecamatan:** {kecamatan}")
+            st.write(f"**GPS lapangan:** {user_lat:.6f}, {user_lon:.6f} (±{accuracy:.0f} m)")
+            st.write("**Jarak ke master:** " + (f"{distance:.0f} meter" if has_master else "koordinat master kosong/ambigu"))
+            st.caption("Berdirilah di lokasi Warkop saat mengirim. Laporan ini tidak mengubah check-in, master, atau penilaian SPG.")
+            with st.form(f"lkk_report_form_{lkk_id}"):
+                issue = st.selectbox("Jenis ketidaksesuaian", list(_LKK_ISSUES), index=None,
+                                     format_func=_LKK_ISSUES.get, placeholder="Pilih jenis masalah")
+                note = st.text_area("Catatan Supervisi (wajib)", max_chars=500)
+                send = st.form_submit_button("📤 Kirim Laporan", type="primary")
+            if send:
+                if not issue or not note.strip():
+                    st.error("Jenis masalah dan catatan wajib diisi.")
+                else:
+                    try:
+                        _lkk_validation_request("lkk_validation_reports", "POST", {
+                            "lkk_id": lkk_id, "lkk_name": str(nama), "kecamatan": str(kecamatan),
+                            "kota": str(kota), "team_name": team, "supervisor_name": supervisor,
+                            "master_latitude": float(master_lat) if has_master else None,
+                            "master_longitude": float(master_lon) if has_master else None,
+                            "gps_latitude": float(user_lat), "gps_longitude": float(user_lon),
+                            "gps_accuracy_m": float(accuracy),
+                            "distance_m": round(distance, 1) if has_master else None,
+                            "issue_type": issue, "supervisor_note": note.strip(), "status": "PENDING"})
+                    except Exception:
+                        st.error("Laporan belum terkirim. Muat ulang halaman untuk memeriksa apakah sudah ada laporan aktif.")
+                    else:
+                        st.session_state["lkk_report_flash"] = "Laporan terkirim ke Admin."
+                        st.rerun()
+
+    with st.expander("📋 Riwayat Laporan Saya", expanded=False):
+        try:
+            mine = _lkk_validation_request("lkk_validation_reports", params={
+                "select": "reported_at,lkk_name,status,lkk_validation_reviews(review_note,reviewed_at)",
+                "team_name": "eq." + team, "supervisor_name": "eq." + supervisor,
+                "issue_type": "neq.NEW_LKK", "order": "reported_at.desc", "limit": "30"})
+        except Exception:
+            st.caption("Riwayat belum dapat dimuat.")
+            return
+        if not mine:
+            st.info("Belum ada laporan.")
+            return
+        st.dataframe(pd.DataFrame([{
+            "Tanggal": _lkk_wib(r.get("reported_at")), "Warkop": r.get("lkk_name"),
+            "Status": _LKK_REPORT_LABEL.get(r.get("status"), r.get("status")),
+            "Catatan Admin": (_lkk_latest_review([r]) or {}).get("review_note") or "-",
+        } for r in mine]), hide_index=True)
+
+
+def _lkk_review_mismatch_rpc(report, decision, master_status, admin, note, lat, lon):
+    if not st.session_state.get("admin_logged_in"):
+        raise PermissionError("Admin login diperlukan")
+    url = _get_streamlit_secret("SUPABASE_URL") or os.environ.get("SUPABASE_URL")
+    key = _get_streamlit_secret("SUPABASE_VALIDATION_KEY") or os.environ.get("SUPABASE_VALIDATION_KEY")
+    if not url or not key:
+        raise RuntimeError("Konfigurasi validasi tidak tersedia")
+    body = {"p_report_id": report["id"], "p_expected_status": report["status"],
+            "p_decision": decision, "p_master_status": master_status,
+            "p_admin_id": admin, "p_admin_name": admin, "p_note": note,
+            "p_latitude": lat, "p_longitude": lon}
+    try:
+        response = requests.post(url.rstrip("/") + "/rest/v1/rpc/lkk_review_mismatch_atomic",
+            headers={"apikey": key, "Authorization": "Bearer " + key,
+                     "Content-Type": "application/json"}, json=body, timeout=20)
+        response.raise_for_status()
+    except requests.RequestException:
+        raise RuntimeError("Keputusan belum dapat dikonfirmasi. Periksa status laporan sebelum mengulang.") from None
+
+
+def render_admin_lkk_mismatch():
+    import pydeck as pdk
+    if not st.session_state.get("admin_logged_in"):
+        return
+    try:
+        reports = _lkk_validation_request("lkk_validation_reports", params={
+            "select": "*,lkk_validation_reviews(*)", "issue_type": "neq.NEW_LKK",
+            "order": "reported_at.desc", "limit": "500"})
+    except Exception as exc:
+        st.warning(str(exc))
+        return
+
+    counts = st.columns(4)
+    for col, (label, group) in zip(counts, (
+            ("Menunggu", ("PENDING",)), ("Dalam proses", ("IN_REVIEW",)),
+            ("Perlu bukti", ("NEED_EVIDENCE",)), ("Selesai", ("APPROVED", "REJECTED", "CLOSED")))):
+        col.metric(label, sum(r["status"] in group for r in reports))
+    if not reports:
+        st.info("Belum ada laporan titik tidak sesuai.")
+        return
+
+    c1, c2, c3 = st.columns(3)
+    f_status = c1.selectbox("Filter status", ["Semua"] + list(_LKK_REPORT_LABEL),
+                            format_func=lambda v: _LKK_REPORT_LABEL.get(v, v), key="lkk_f_status")
+    f_warkop = c2.selectbox("Filter Warkop", ["Semua"] + sorted({r["lkk_name"] for r in reports}), key="lkk_f_warkop")
+    period = c3.date_input("Filter tanggal", value=(), key="lkk_f_period")
+    day = lambda r: pd.to_datetime(r["reported_at"], utc=True).tz_convert("Asia/Jakarta").date()
+    shown = [r for r in reports
+             if f_status in ("Semua", r["status"]) and f_warkop in ("Semua", r["lkk_name"])
+             and (len(period) != 2 or period[0] <= day(r) <= period[1])]
+    if not shown:
+        st.info("Tidak ada laporan yang cocok dengan filter.")
+        return
+    st.dataframe(pd.DataFrame([{
+        "Tanggal": _lkk_wib(r["reported_at"]), "Warkop": r["lkk_name"],
+        "Supervisi": r.get("supervisor_name"), "Jarak (m)": r.get("distance_m"),
+        "Status": _LKK_REPORT_LABEL.get(r["status"], r["status"])} for r in shown]), hide_index=True)
+
+    by_id = {r["id"]: r for r in shown}
+    report = by_id[st.selectbox("Pilih laporan untuk diperiksa", list(by_id), key="lkk_pick",
+        format_func=lambda i: f"{by_id[i]['lkk_name']} | {_lkk_wib(by_id[i]['reported_at'])} | {i[:8]}")]
+    rid = report["id"]
+    history = sorted(report.get("lkk_validation_reviews") or [],
+                     key=lambda v: pd.to_datetime(v["reviewed_at"], utc=True))
+    st.markdown("#### 🔎 Detail pemeriksaan")
+    st.write({
+        "Warkop": report["lkk_name"], "Kecamatan": report["kecamatan"],
+        "Pelapor": report.get("supervisor_name"), "Team": report.get("team_name"),
+        "Jenis masalah": _LKK_ISSUES.get(report.get("issue_type"), report.get("issue_type")),
+        "Catatan Supervisi": report.get("supervisor_note"),
+        "Jarak ke master (m)": report.get("distance_m"),
+        "Akurasi GPS (m)": report.get("gps_accuracy_m"),
+        "Status laporan": _LKK_REPORT_LABEL.get(report["status"], report["status"]),
+        "Status master": _LKK_MASTER_LABEL.get(history[-1]["master_validation_status"]) if history else _LKK_MASTER_LABEL["UNVERIFIED"],
+    })
+
+    points = [{"nama": "GPS laporan Supervisi", "lat": report["gps_latitude"],
+               "lon": report["gps_longitude"], "color": [30, 110, 255]}]
+    if report.get("master_latitude") is not None and report.get("master_longitude") is not None:
+        points.append({"nama": "Master Warkop", "lat": report["master_latitude"],
+                       "lon": report["master_longitude"], "color": [110, 110, 110]})
+    if history and history[-1].get("proposed_latitude") is not None:
+        points.append({"nama": "Usulan koordinat baru", "lat": history[-1]["proposed_latitude"],
+                       "lon": history[-1]["proposed_longitude"], "color": [20, 160, 70]})
+    layers = [pdk.Layer("ScatterplotLayer", points, get_position="[lon, lat]", get_fill_color="color",
+                        get_radius=6, radius_min_pixels=5, radius_max_pixels=8, pickable=True)]
+    if len(points) > 1 and points[1]["nama"] == "Master Warkop":
+        layers.insert(0, pdk.Layer("LineLayer", [{"a": [points[1]["lon"], points[1]["lat"]],
+                                                  "b": [points[0]["lon"], points[0]["lat"]]}],
+                                   get_source_position="a", get_target_position="b",
+                                   get_color=[230, 120, 20], get_width=2))
+    distance = float(report.get("distance_m") or 0)
+    zoom = 17 if distance < 100 else 16 if distance < 300 else 15 if distance < 700 else 14 if distance < 1500 else 12
+    st.pydeck_chart(pdk.Deck(layers=layers, map_style=None, tooltip={"text": "{nama}"},
+        initial_view_state=pdk.ViewState(latitude=sum(p["lat"] for p in points) / len(points),
+                                         longitude=sum(p["lon"] for p in points) / len(points), zoom=zoom)))
+    st.caption("⚪ Master · 🔵 GPS laporan · 🟢 Usulan. Garis menunjukkan jarak lurus, bukan rute.")
+
+    if report["status"] in _LKK_OPEN_STATUS:
+        st.markdown("#### ✅ Keputusan validasi")
+        decision = st.selectbox("Status laporan", ["IN_REVIEW", "NEED_EVIDENCE", "APPROVED", "REJECTED"],
+                                format_func=_LKK_REPORT_LABEL.get, key=f"lkk_dec_{rid}")
+        allowed = {"APPROVED": ["INCORRECT"], "REJECTED": ["VERIFIED", "NEEDS_REVIEW"]}.get(decision, ["NEEDS_REVIEW"])
+        master_status = st.selectbox("Status master", allowed, format_func=_LKK_MASTER_LABEL.get,
+                                     key=f"lkk_master_{rid}_{decision}")
+        note = st.text_area("Catatan Admin (wajib)", key=f"lkk_note_{rid}")
+        lat = lon = None
+        if decision == "APPROVED" and st.checkbox("Sertakan usulan koordinat baru", key=f"lkk_prop_{rid}"):
+            a, b = st.columns(2)
+            lat = a.number_input("Latitude usulan", -90.0, 90.0, float(report["gps_latitude"]), format="%.6f", key=f"lkk_lat_{rid}")
+            lon = b.number_input("Longitude usulan", -180.0, 180.0, float(report["gps_longitude"]), format="%.6f", key=f"lkk_lon_{rid}")
+        if st.button("💾 Simpan Pemeriksaan", type="primary", key=f"lkk_save_{rid}"):
+            if not note.strip():
+                st.error("Catatan wajib diisi.")
+            else:
+                admin = str(st.session_state.get("admin_name") or st.session_state.get("username") or "Admin")
+                try:
+                    _lkk_review_mismatch_rpc(report, decision, master_status, admin, note.strip(), lat, lon)
+                except Exception as exc:
+                    st.error(str(exc))
+                else:
+                    st.rerun()
+
+    st.markdown("#### 📜 Riwayat validasi")
+    if not history:
+        st.caption("Belum ada pemeriksaan.")
+    else:
+        st.dataframe(pd.DataFrame([{
+            "Waktu": _lkk_wib(v["reviewed_at"]), "Admin": v.get("admin_name"),
+            "Status laporan": _LKK_REPORT_LABEL.get(v.get("new_status"), v.get("new_status")),
+            "Status master": _LKK_MASTER_LABEL.get(v.get("master_validation_status")),
+            "Catatan": v.get("review_note")} for v in history]), hide_index=True)
+
+
 def render_admin_lkk_validation():
     if not st.session_state.get("admin_logged_in"):
         st.error("Hanya Admin yang boleh memeriksa validasi LKK")
@@ -15017,7 +15289,8 @@ def render_admin_lkk_validation():
     try:
         reports = _lkk_validation_request("lkk_validation_reports", params={
             "select": "id,lkk_id,lkk_name,kota,kecamatan,team_name,supervisor_name,gps_latitude,gps_longitude,status,reported_at,operational_point_id",
-            "status": "in.(PENDING,IN_REVIEW,NEED_EVIDENCE)", "order": "reported_at.desc", "limit": "200"})
+            "status": "in.(PENDING,IN_REVIEW,NEED_EVIDENCE)", "issue_type": "eq.NEW_LKK",
+            "order": "reported_at.desc", "limit": "200"})
     except Exception as exc:
         st.error(str(exc))
         return
@@ -15049,8 +15322,8 @@ def render_admin_lkk_validation():
     st.caption("Penerapan ke master dilakukan terpisah setelah APPROVED agar kegagalan Excel dapat dipulihkan.")
     try:
         approved = _lkk_validation_request("lkk_validation_reports", params={
-            "select":"id,lkk_id,lkk_name,kecamatan,kota,gps_latitude,gps_longitude,status",
-            "status":"eq.APPROVED", "limit":"200", "order":"reported_at.desc"})
+            "select":"id,lkk_id,lkk_name,kecamatan,kota,gps_latitude,gps_longitude,status,issue_type",
+            "status":"eq.APPROVED", "issue_type":"eq.NEW_LKK", "limit":"200", "order":"reported_at.desc"})
         if approved:
             choices = {r["lkk_name"] + " | " + r["id"][:8]: r for r in approved}
             approved_report = choices[st.selectbox("LKK disetujui untuk diterapkan ke master", list(choices))]
