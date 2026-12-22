@@ -59,6 +59,71 @@ class GoogleSheetBackupTests(unittest.TestCase):
             "master_data": {},
         }))
 
+    @patch("reportspg.requests.post")
+    @patch("reportspg.get_supabase_config", return_value=("https://test.supabase.co", "key"))
+    def test_automatic_backup_upserts_rolling_row(self, _mock_config, mock_post):
+        snapshot = reportspg._seal_supabase_snapshot({
+            "backup_version": 1,
+            "datasets": {},
+            "master_data": {},
+        })
+
+        reportspg.post_supabase_backup(snapshot, rolling=True)
+
+        request = mock_post.call_args.kwargs
+        self.assertEqual(request["params"], {"on_conflict": "backup_key"})
+        self.assertEqual(request["json"]["backup_key"], "automatic_current")
+        self.assertIn("created_at", request["json"])
+        self.assertIn("resolution=merge-duplicates", request["headers"]["Prefer"])
+
+    @patch("reportspg.requests.post")
+    @patch("reportspg.get_supabase_config", return_value=("https://test.supabase.co", "key"))
+    def test_manual_backup_keeps_a_separate_history_row(self, _mock_config, mock_post):
+        snapshot = reportspg._seal_supabase_snapshot({
+            "backup_version": 1,
+            "datasets": {},
+            "master_data": {},
+        })
+
+        reportspg.post_supabase_backup(snapshot)
+
+        request = mock_post.call_args.kwargs
+        self.assertNotIn("params", request)
+        self.assertNotIn("backup_key", request["json"])
+        self.assertEqual(request["headers"]["Prefer"], "return=minimal")
+
+    @patch("reportspg.post_supabase_backup")
+    @patch("reportspg._backup_file_signature", return_value="file-signature")
+    def test_automatic_backup_skips_unchanged_snapshot_content(
+        self, _mock_file_signature, mock_post
+    ):
+        first_snapshot = reportspg._seal_supabase_snapshot({
+            "backup_version": 1,
+            "captured_at": "2026-12-22T00:00:00+00:00",
+            "datasets": {"rekap_laporan": [["Waktu"], ["2026-12-22"]]},
+            "master_data": {},
+        })
+        second_snapshot = reportspg._seal_supabase_snapshot({
+            **first_snapshot,
+            "captured_at": "2026-12-23T00:00:00+00:00",
+        })
+
+        with patch.dict(
+            os.environ,
+            {
+                reportspg._LAST_BACKUP_SIGNATURE_KEY: "",
+                reportspg._LAST_BACKUP_CONTENT_KEY: "",
+            },
+            clear=False,
+        ), patch(
+            "reportspg.load_supabase_backup_data",
+            side_effect=[first_snapshot, second_snapshot],
+        ):
+            self.assertTrue(reportspg._post_full_backup(automatic=True))
+            self.assertFalse(reportspg._post_full_backup(automatic=True))
+
+        mock_post.assert_called_once_with(first_snapshot, rolling=True)
+
     def test_restore_modes_select_only_their_dataset_groups(self):
         snapshot = {
             "backup_version": 1,

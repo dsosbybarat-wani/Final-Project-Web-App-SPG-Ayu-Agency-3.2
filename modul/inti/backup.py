@@ -404,27 +404,42 @@ def get_latest_supabase_backup(timeout=(10, 120)):
     return backup
 
 
-def post_supabase_backup(snapshot):
+def post_supabase_backup(snapshot, *, rolling=False):
     validate_supabase_snapshot(snapshot)
     snapshot = _seal_supabase_snapshot(snapshot)
     supabase_url, supabase_key = get_supabase_config()
+    payload = {"data": snapshot}
+    headers = {
+        "apikey": supabase_key,
+        "Authorization": f"Bearer {supabase_key}",
+        "Content-Type": "application/json",
+        "Prefer": "return=minimal",
+    }
+    request_options = {}
+    if rolling:
+        payload.update(
+            {
+                "backup_key": _AUTO_BACKUP_KEY,
+                "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            }
+        )
+        headers["Prefer"] = "resolution=merge-duplicates,return=minimal"
+        request_options["params"] = {"on_conflict": "backup_key"}
 
     response = requests.post(
         f"{supabase_url}/rest/v1/app_backups",
-        json={"data": snapshot},
-        headers={
-            "apikey": supabase_key,
-            "Authorization": f"Bearer {supabase_key}",
-            "Content-Type": "application/json",
-            "Prefer": "return=minimal",
-        },
+        json=payload,
+        headers=headers,
         timeout=(10, 120),
+        **request_options,
     )
 
     response.raise_for_status()
 
 
 _LAST_BACKUP_SIGNATURE_KEY = "AYU_LAST_BACKUP_SIGNATURE"
+_LAST_BACKUP_CONTENT_KEY = "AYU_LAST_BACKUP_CONTENT_SHA256"
+_AUTO_BACKUP_KEY = "automatic_current"
 
 
 def _backup_file_signature() -> str:
@@ -464,10 +479,23 @@ def _auto_backup_blocked() -> bool:
     return status in {"error", "skipped", "running"}
 
 
-def _post_full_backup() -> None:
+def _snapshot_content_fingerprint(snapshot: dict) -> str:
+    content = {key: value for key, value in snapshot.items() if key != "captured_at"}
+    return _snapshot_fingerprint(content)
+
+
+def _post_full_backup(*, automatic=False) -> bool:
     signature = _backup_file_signature()
-    post_supabase_backup(load_supabase_backup_data())
+    snapshot = load_supabase_backup_data()
+    content_signature = _snapshot_content_fingerprint(snapshot)
+    if automatic and os.environ.get(_LAST_BACKUP_CONTENT_KEY) == content_signature:
+        os.environ[_LAST_BACKUP_SIGNATURE_KEY] = signature
+        return False
+
+    post_supabase_backup(snapshot, rolling=automatic)
     os.environ[_LAST_BACKUP_SIGNATURE_KEY] = signature
+    os.environ[_LAST_BACKUP_CONTENT_KEY] = content_signature
+    return True
 
 
 def trigger_auto_supabase_backup(reason):
@@ -478,7 +506,7 @@ def trigger_auto_supabase_backup(reason):
         )
         return False
     try:
-        _post_full_backup()
+        _post_full_backup(automatic=True)
     except (OSError, RuntimeError, TypeError, ValueError, requests.RequestException) as exc:
         st.warning(f"Auto-backup Supabase ({reason}) tertunda: {exc}")
         return False

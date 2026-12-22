@@ -250,21 +250,15 @@ Supabase, dan digunakan kembali setelah refresh atau reboot.
    `public.app_backups` melalui Supabase REST API. Snapshot mencakup rekap laporan
    dan Supervisi, jadwal dan detail/auditnya, master Warkop/LKK, status kunjungan,
    Master BUMO, stok, titik LKK terkunci, pengaturan geotag, foto SPG, hak akses,
-   GeoJSON, serta seluruh master dan konfigurasi. Data Event tidak masuk ke snapshot
-   ini. Snapshot baru memiliki
+   GeoJSON, seluruh master/konfigurasi, serta data Event pada
+   `master_data.data_event`. Snapshot baru memiliki
    SHA-256 fingerprint; snapshot versi 1 yang lebih lama tanpa fingerprint tetap
    dapat dibaca.
-2. Buat tabel berikut di SQL Editor Supabase:
-
-   ```sql
-   create table if not exists public.app_backups (
-       id bigint generated always as identity primary key,
-       created_at timestamptz not null default now(),
-       data jsonb not null
-   );
-
-   alter table public.app_backups enable row level security;
-   ```
+2. Jalankan migrasi
+   [`supabase/migrations/202612220002_rolling_automatic_backups.sql`](supabase/migrations/202612220002_rolling_automatic_backups.sql)
+   di SQL Editor Supabase. Migrasi menyiapkan tabel backup jika belum ada dan
+   menambahkan `backup_key` unik untuk snapshot otomatis berjalan. Baris lama tidak
+   dihapus.
 
 3. Atur `SUPABASE_URL` dan `SUPABASE_KEY` pada Streamlit secrets, environment,
    atau file lokal `config/.env`. `SUPABASE_KEY` harus berupa service-role key
@@ -278,7 +272,10 @@ Supabase, dan digunakan kembali setelah refresh atau reboot.
    SUPABASE_KEY = "<service-role-key>"
    ```
 
-4. Backup disimpan sebagai satu baris per operasi. Sebelum restore, aplikasi
+4. Backup otomatis memakai satu baris berjalan (`backup_key=automatic_current`)
+   yang diperbarui saat isi data berubah; isi snapshot yang sama tidak dikirim
+   ulang. Tombol **Backup ke Supabase** tetap membuat checkpoint riwayat baru.
+   Snapshot lama yang sudah tersimpan tidak dihapus oleh sistem ini. Sebelum restore, aplikasi
    menyimpan safety snapshot lokal di `.supabase_restore_safety/latest.json`.
    Pratinjau dan konfirmasi wajib dilakukan sebelum perubahan. Pilih **Full replace**
    untuk seluruh data, **Master replace** untuk master/konfigurasi/jadwal,
@@ -345,24 +342,17 @@ pengiriman ulang; ID unik mencegah duplikasi saat pengiriman dicoba kembali.
 
 ### Backup Penjualan Event
 
-Data Event tersimpan di `data_event.json` dan di-backup ke tabel terpisah,
-`public.app_event_backups`. Buat tabel ini di SQL Editor Supabase:
+Data Event tersimpan di `data_event.json` dan juga tercakup dalam snapshot reguler
+`public.app_backups`. Selain itu, backup Event memakai tabel terpisah
+`public.app_event_backups`. Tabel dan indeks rolling backup disiapkan oleh migrasi
+`202612220002_rolling_automatic_backups.sql`.
 
-```sql
-create table if not exists public.app_event_backups (
-    id bigint generated always as identity primary key,
-    created_at timestamptz not null default now(),
-    data jsonb not null
-);
-
-alter table public.app_event_backups enable row level security;
-```
-
-Backup otomatis dicoba setelah perubahan Event. Admin Event juga dapat memilih
+Backup otomatis Event memperbarui satu baris berjalan saat data Event berubah.
+Admin Event juga dapat memilih
 **Backup & load backup Supabase Event** untuk membuat backup atau memulihkan snapshot
 terbaru; pemulihan meminta konfirmasi karena mengganti seluruh data Event lokal.
-Backup Event memakai `SUPABASE_URL` dan `SUPABASE_KEY`, tetapi tidak tercampur
-dengan snapshot operasional reguler `public.app_backups`.
+Tombol backup manual tetap membuat checkpoint terpisah. Semua backup memakai
+`SUPABASE_URL` dan `SUPABASE_KEY`.
 
 ## Penyimpanan dan Entitas
 

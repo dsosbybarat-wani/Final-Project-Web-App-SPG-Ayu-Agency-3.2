@@ -6,7 +6,7 @@ import os
 import secrets
 import tempfile
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 
 import pandas as pd
@@ -104,21 +104,58 @@ def save_event_store(
     return None
 
 
-def backup_event_store_to_supabase(path: str = EVENT_DATA_FILE) -> None:
+_AUTO_EVENT_BACKUP_KEY = "automatic_current"
+_LAST_EVENT_AUTO_BACKUP_FINGERPRINT = None
+
+
+def _event_store_fingerprint(store: dict) -> str:
+    encoded = json.dumps(
+        store,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def backup_event_store_to_supabase(
+    path: str = EVENT_DATA_FILE,
+    *,
+    rolling: bool = True,
+) -> None:
+    global _LAST_EVENT_AUTO_BACKUP_FINGERPRINT
     supabase_url, supabase_key = _supabase_event_config()
 
     store = load_event_store(path)
+    fingerprint = _event_store_fingerprint(store)
+    if rolling and fingerprint == _LAST_EVENT_AUTO_BACKUP_FINGERPRINT:
+        return
+
+    payload = {"data": store}
+    headers = {
+        "apikey": supabase_key,
+        "Authorization": f"Bearer {supabase_key}",
+        "Content-Type": "application/json",
+        "Prefer": "return=minimal",
+    }
+    request_options = {}
+    if rolling:
+        payload.update(
+            {
+                "backup_key": _AUTO_EVENT_BACKUP_KEY,
+                "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            }
+        )
+        headers["Prefer"] = "resolution=merge-duplicates,return=minimal"
+        request_options["params"] = {"on_conflict": "backup_key"}
+
     try:
         response = requests.post(
             f"{supabase_url}/rest/v1/app_event_backups",
-            json={"data": store},
-            headers={
-                "apikey": supabase_key,
-                "Authorization": f"Bearer {supabase_key}",
-                "Content-Type": "application/json",
-                "Prefer": "return=minimal",
-            },
+            json=payload,
+            headers=headers,
             timeout=(10, 30),
+            **request_options,
         )
         response.raise_for_status()
     except requests.HTTPError as exc:
@@ -129,6 +166,7 @@ def backup_event_store_to_supabase(path: str = EVENT_DATA_FILE) -> None:
         raise RuntimeError(
             "Tidak dapat menghubungi Supabase untuk backup Event."
         ) from exc
+    _LAST_EVENT_AUTO_BACKUP_FINGERPRINT = fingerprint
 
 
 def _supabase_event_config() -> tuple[str, str]:
@@ -1851,7 +1889,7 @@ def _render_event_admin(
             ):
                 try:
                     with st.spinner("Menyimpan backup Event ke Supabase..."):
-                        backup_event_store_to_supabase(data_path)
+                        backup_event_store_to_supabase(data_path, rolling=False)
                 except RuntimeError as exc:
                     st.error(f"Backup Event gagal: {exc}")
                 else:
