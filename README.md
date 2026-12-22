@@ -1,101 +1,171 @@
-# Laporan SPG
+# Ayu Agency - Laporan & Monitoring SPG
 
-Dokumentasi arsitektur sistem monitoring, jadwal, dan pelaporan SPG.
+Panduan alur kerja, data, dan pengelolaan aplikasi operasional Ayu Agency.
 
 ## Gambaran Sistem
 
-Laporan SPG adalah aplikasi berbasis Streamlit yang dijalankan sebagai satu proses
-web aplikasi. Sistem memiliki tiga peran utama:
+Sistem berjalan sebagai aplikasi Streamlit dengan dua alur yang datanya terpisah:
 
-- **SPG**: memilih lokasi berdasarkan jadwal, mengisi laporan konsumen, dan melihat
-  rekap evaluasi.
-- **Supervisi**: mencatat jumlah kontak manual serta memantau konsumen dan omset
-  per titik Warkop/LKK.
-- **Admin**: mengelola master team, SPG, kendaraan, merek, lokasi, jadwal, analitik,
-  peta rute, dan backup data.
+- **Operasional reguler**: SPG, Supervisi, rekapitulasi penjualan, dan panel Admin.
+- **Penjualan Event**: pencatatan stok dan transaksi event, dikelola terpisah dari
+  jadwal dan data transaksi reguler.
+
+Pada aplikasi reguler, jadwal harian menentukan team, personel, kendaraan, wilayah,
+dan lokasi kerja. Entry transaksi disimpan lebih dahulu ke penyimpanan lokal lalu
+disinkronkan ke Supabase. Admin mengelola master, memantau laporan, dan mengatur
+backup. Akses **Admin Event** dan **Team Event** hanya berlaku di halaman Event.
 
 ## Diagram Arsitektur
 
 ```mermaid
 flowchart TB
-    SPG["Pengguna SPG\nBrowser Mobile/Desktop"]
-    SUP["Supervisor Lapangan\nBrowser Mobile/Desktop"]
-    ADM["Admin\nBrowser"]
-    GPS["Browser Geolocation API"]
-    ST["Streamlit Application\nreportspg.py"]
+    SPG["SPG"]
+    SUP["Supervisi"]
+    REKAP["Rekapitulasi"]
+    ADM["Admin reguler"]
+    EVENTTEAM["Team Event"]
+    EVENTADM["Admin Event"]
+    ST["Aplikasi Reguler\nreportspg.py + modul/"]
+    EVENT["Halaman Event\nevent_mode.py"]
     GEO["GeoJSON Wilayah\nSurabaya Barat / Gresik"]
-    LOCAL["Penyimpanan Lokal\nCSV, Excel, dan JSON"]
+    LOCAL["Penyimpanan lokal\nCSV, Excel, JSON, journal"]
     SHEET["Google Spreadsheet"]
     GAS["Google Apps Script\nWeb App"]
-    SUPABASE["Supabase\nPostgreSQL JSONB"]
+    SUPABASE["Supabase\nbackup + app_entries"]
+    EVENTFILE["data_event.json"]
+    EVENTBACKUP["Supabase\napp_event_backups"]
 
     SPG --> ST
     SUP --> ST
+    REKAP --> ST
     ADM --> ST
-    SPG --> GPS
-    SUP --> GPS
-    GPS --> ST
+    EVENTTEAM --> EVENT
+    EVENTADM --> EVENT
     ST --> GEO
     ST <--> LOCAL
     ST --> GAS
     GAS <--> SHEET
-    ST --> SUPABASE
+    ST <--> SUPABASE
+    EVENT <--> EVENTFILE
+    EVENT <--> EVENTBACKUP
 ```
 
 ## Komponen Utama
 
 | Komponen | Lokasi | Tanggung Jawab |
 |---|---|---|
-| Entry point | `reportspg.py` | Mengatur konfigurasi Streamlit lalu memanggil aplikasi |
-| Aplikasi, komponen UI, autentikasi, penyimpanan, backup, geografi, dan aturan domain | `reportspg.py` | Alur utama aplikasi dan routing halaman admin |
-| Form dan master jadwal | `schedule_entry.py` | Entry jadwal, alokasi kendaraan/merek, dan detail penugasan beserta helper yang dibutuhkan |
-| Sinkronisasi team dan brand | `team_brand_sync.py` | Pencocokan brand dan sinkronisasi master team |
-| Helper bersama | `shared_helpers.py` | Pembacaan/penulisan file atomik, normalisasi, dan konstanta brand |
-| Halaman evaluasi | `pages/admin/evaluation.py`, `pages/admin/evaluation_advanced.py` | Laporan compliance, integritas data, dan evaluasi lanjutan |
-| Filter Dashboard Utama | Admin → Dashboard | Rentang tanggal dan dropdown brand dengan Pilih Semua untuk ringkasan, tabel penjualan, dan grafik batang |
-| Pengaturan geotag | Admin → Pengaturan Geotag | Mengatur apakah laporan penjualan SPG wajib berada di dalam poligon |
-| Jadwal hari ini | Admin → Hari Ini | Menambah jadwal mendadak untuk sektor yang belum terisi serta mengedit team, personel, supervisi, dan brand |
-| Log perubahan jadwal | Admin → Operasional → Log Perubahan Jadwal | Menampilkan penambahan, penghapusan, dan perubahan team/SPG/Supervisi beserta lokasi dan waktu; filter berdasarkan rentang tanggal, jenis, dan nama personel |
-| Evaluasi Budget | Admin → Evaluasi Budget | Rekap fee SPG, Supervisi, Management, dan Cost Ratio dengan filter tahun/bulan/team; omzet memakai jumlah bungkus × harga konsumen master |
-| Master Fee SPG & Supervisi | Admin → Master Data | Mengatur fee harian SPG dan Supervisi yang juga dipakai perhitungan tagihan |
-| Master Management Fee | Admin → Master Data | Memilih skema 15%/10% berdasarkan target atau default 10%; pilihan tersimpan di JSON dan dicadangkan |
-| Leaderboard SPG | Admin → Leaderboard SPG | Filter rentang tanggal dan dropdown Nama SPG dengan Pilih Semua; kartu capaian diikuti daftar lengkap penilaian, dengan pencapaian berdasarkan target SPG untuk brand yang terjual serta total omset dan konsumen sesuai rentang tanggal |
-| Success Rate LKK | Admin → Evaluasi → Success Rate LKK | Membandingkan transaksi pembelian dan total bungkus seluruh brand dengan kontak konsumen Supervisi per team dan titik LKK; tampilkan Top 10 serta tabel lengkap tersembunyi dengan filter kota/kabupaten dan kecamatan/sektor |
-| Penyimpanan operasional | `*.csv`, `*.xlsx`, `*.json` | Menyimpan rekap laporan, kontak supervisi, jadwal, master data, dan detail penugasan |
-| Batas geografis | `Surabaya Barat.geojson`, `Gresik.geojson` | Memvalidasi posisi pengguna terhadap wilayah kerja |
-| Sinkronisasi awan | Google Apps Script + Google Spreadsheet; Supabase REST API | Backup dan pemuatan data melalui Google Sheets, serta snapshot backup ke Supabase |
+| Entry dan pemuatan modul reguler | `reportspg.py` | Memuat berkas `modul/` secara berurutan dan mengatur navigasi aplikasi reguler |
+| Halaman aplikasi reguler | `pages/SPG_Reguler.py` | Menjalankan login SPG/Supervisi, rekapitulasi, dan panel Admin |
+| Proses lapangan | `modul/lapangan/` | Form transaksi SPG, entry Supervisi, validasi lokasi, serta peta LKK |
+| Menu dan halaman Admin | `modul/inti/menu_admin.py`, `modul/inti/routing_admin.py`, `modul/master_data/`, `modul/monitoring/`, `modul/evaluasi/` | Navigasi, konfigurasi master, operasional, monitoring, dan evaluasi |
+| Halaman Penjualan Event | `pages/Penjualan_Event.py`, `event_mode.py` | Alur Event terpisah, termasuk team/PIN, stok, penjualan, rekonsiliasi, dan laporan |
+| Master jadwal dan helper | `schedule_entry.py`, `shared_helpers.py` | Membaca/menyimpan jadwal, penugasan, dan file secara atomik |
+| Penyimpanan reguler | CSV, Excel, JSON, journal transaksi | Data kerja lokal; entry transaksi baru juga masuk antrean sinkronisasi Supabase |
+| Penyimpanan Event | `data_event.json` | Data Event terpisah dari transaksi reguler |
+| Batas geografis | `Surabaya Barat.geojson`, `Gresik.geojson` | Validasi dan tampilan lokasi dalam wilayah kerja |
+| Backup dan sinkronisasi | Supabase REST API; Google Apps Script + Google Spreadsheet | Snapshot, sinkronisasi entry, dan pemulihan data |
 
-Alur SPG dan supervisi, rekap laporan, serta seluruh halaman admin berada di
-`reportspg.py` dan memakai modul `schedule_entry.py`, `team_brand_sync.py`,
-`shared_helpers.py`, serta halaman evaluasi di `pages/admin/`.
+`reportspg.py` adalah pemuat modul dan router, bukan satu-satunya tempat
+implementasi. Halaman reguler memakai fungsi di `modul/`; Event berjalan melalui
+`event_mode.py` dan menyimpan data terpisah.
+
+## Menjalankan Aplikasi
+
+Untuk menjalankan aplikasi reguler dan halaman Event secara lokal:
+
+```bash
+pip install -r requirements.txt
+streamlit run reportspg.py
+```
+
+Atur `ADMIN_PASSWORD` sebelum memakai panel Admin. Untuk backup, restore, dan
+sinkronisasi transaksi Supabase, atur `SUPABASE_URL` serta `SUPABASE_KEY` di
+Streamlit secrets atau environment. Jangan commit file secret atau service-role
+key. Integrasi Google Sheets hanya diperlukan jika fitur backup/load Google Sheets
+digunakan.
 
 ## Alur Data
 
 ### Login dan Penentuan Jadwal
 
-1. Pengguna memilih mode SPG atau Supervisi.
-2. Sistem memilih nama team dari master nama team.
-3. Sistem membaca jadwal harian untuk mendapatkan kota, kecamatan, kendaraan, dan
-   penugasan team.
-4. Login hanya dilanjutkan jika team memiliki jadwal pada hari berjalan. Mode
-   Supervisi memerlukan satu plat kendaraan yang konsisten pada jadwal.
+1. Pada aplikasi reguler, pilih **SPG**, **Supervisi**, atau **Rekapitulasi Penjualan**.
+   Panel Admin dibuka terpisah melalui tombol **Masuk Panel Admin**.
+2. SPG dan Supervisi memilih team dari jadwal hari berjalan. Sistem mengisi wilayah,
+   kecamatan/sektor, nama personel, kendaraan, dan tugas dari jadwal yang aktif.
+3. Login lapangan hanya dapat dilanjutkan jika team memiliki jadwal. Supervisi wajib
+   memakai PIN dan jadwalnya harus memiliki tepat satu plat kendaraan yang konsisten.
+   PIN SPG diwajibkan jika opsi tersebut diaktifkan Admin pada menu **PIN & Hak Akses**.
+4. Rekapitulasi memilih team dan tanggal, lalu menampilkan rekap tanpa membuka form
+   entry transaksi.
+5. Panel Admin menggunakan kata sandi `ADMIN_PASSWORD` dan memiliki navigasi
+   Monitoring, Evaluasi, Operasional, Master Data, serta Data & Lanjutan.
 
 ### Pelaporan SPG
 
-1. Browser mengambil koordinat melalui `streamlit-js-eval`.
-2. Koordinat dicek terhadap GeoJSON wilayah kota.
-3. SPG memilih kecamatan, warkop/LKK, nama SPG, dan data konsumen.
-4. Data laporan disimpan ke `rekap_laporan_spg.csv`.
-5. Rekap per tim, merek, periode, dan lokasi dihitung dari DataFrame Pandas.
+1. Browser meminta koordinat GPS. Pemeriksaan geofence menggunakan GeoJSON dan
+   mengikuti pengaturan Admin; kondisi GPS/poligon yang tidak dapat diverifikasi
+   ditampilkan kepada pengguna.
+2. Team, SPG, lokasi, dan daftar brand mengikuti jadwal serta master. Brand yang
+   dapat dipilih mengikuti alokasi brand team.
+3. Form mencatat konsumen, jumlah bungkus, gender, rentang umur, kontak, dan rokok
+   asal (BUMO). **Simpan Draft** hanya menyimpan sementara pada sesi browser;
+   **Kirim Laporan** menyimpan transaksi.
+4. Transaksi baru masuk ke `rekap_laporan_spg.csv` melalui journal lokal, lalu
+   disinkronkan ke Supabase `app_entries`. Jika koneksi gagal, entry tetap di lokal
+   dan menunggu sinkronisasi ulang.
+5. Harga, omzet, target, fee, dan skema management fee yang relevan disimpan sebagai
+   snapshot transaksi agar evaluasi historis tidak bergantung pada perubahan master
+   di masa mendatang.
 
 ### Pelaporan Supervisi
 
-1. Supervisor memilih lokasi dari penugasan jadwal.
-2. Sistem mencatat jumlah kontak manual ke
-   `rekap_kontak_supervisi.csv`.
-3. Dashboard menggabungkan data supervisi dengan laporan SPG berdasarkan
-   kecamatan dan warkop/LKK.
-4. Rekap menampilkan jumlah kontak, konsumen beli, jumlah SPG, dan total bungkus.
+1. Supervisi masuk dengan team, PIN, dan satu plat kendaraan sesuai jadwal, lalu
+   memilih kecamatan dan titik Warkop/LKK.
+2. Jika titik belum ada, Supervisi dapat mengajukan LKK baru beserta nama, alamat,
+   dan GPS. Sistem memeriksa poligon kecamatan serta memberi peringatan untuk
+   kemungkinan titik duplikat; titik baru menunggu pemeriksaan Admin.
+3. Supervisi dapat mengirim laporan ketidaksesuaian nama, alamat, atau koordinat
+   master. Admin meninjau laporan dan dapat menyetujui usulan koreksi koordinat.
+4. Setelah SPG selesai berjualan di titik tersebut, Supervisi memasukkan jumlah
+   kontak konsumen total team (bukan per SPG atau per brand). Entry disimpan ke
+   `rekap_kontak_supervisi.csv` dan disinkronkan ke Supabase `app_entries`.
+5. Rekap menggabungkan data kontak Supervisi dengan transaksi SPG untuk menampilkan
+   konsumen beli, jumlah SPG, bungkus, dan omzet per team/lokasi.
+
+### Rekapitulasi Penjualan
+
+Mode ini menampilkan laporan untuk team dan tanggal pilihan, termasuk stok yang
+dibawa, penjualan per SPG, stok terjual/sisa, kunjungan Warkop wajib, dan titik yang
+dikunjungi. Dari mode ini, stok tidak dapat dikoreksi; perubahan dilakukan melalui
+alur Supervisi atau Admin yang sesuai.
+
+### Penjualan Event
+
+Halaman **Penjualan Event** berjalan terpisah dari aplikasi reguler dan tidak
+menggunakan jadwal, geofence, atau alokasi brand reguler.
+
+1. **Admin Event** masuk dengan `ADMIN_PASSWORD`, membuat atau membuka Event, lalu
+   mengatur produk, team, kanal, anggota/PIN, dan stok.
+2. **Team Event** memilih Event yang terbuka dan team-nya, lalu masuk dengan PIN
+   team untuk mencatat kegiatan penjualan dan pergerakan stok.
+3. Admin meninjau rekonsiliasi, menutup atau membuka kembali Event, dan mengunduh
+   laporan Excel. Event yang ditutup mengunci penjualan dan pergerakan stok.
+4. Data Event disimpan terpisah di `data_event.json`. Perubahan mencoba membuat
+   backup ke tabel Supabase `app_event_backups`; Admin juga dapat memuat snapshot
+   Event terbaru setelah memeriksa dan mengonfirmasi penggantian data lokal.
+
+### Panel Admin dan Master Warkop
+
+Panel Admin memiliki kelompok menu **Monitoring**, **Evaluasi**, **Operasional**,
+**Master Data**, dan **Data & Lanjutan**. Isinya mencakup Dashboard, Hari Ini,
+Leaderboard, peta, evaluasi, jadwal, upload data, log perubahan jadwal, master
+personel/team/brand/harga/fee/kendaraan, backup, dan SQL Editor Supabase.
+
+Di **Master Data → Lokasi Warkop → Kelola Warkop Aktif**, Admin dapat mencari nama
+Warkop/LKK dengan mengetik sebagian nama. Tabel menampilkan kota, kecamatan/daerah,
+alamat, status kunjungan, latitude, dan longitude dari master aktif. Latitude dan
+longitude pada tabel ini hanya untuk dilihat; perubahan koordinat dilakukan melalui
+alur validasi atau pengelolaan master yang disediakan.
 
 ### Upload Laporan Supervisi
 
@@ -136,7 +206,8 @@ jadwal aplikasi dan kegagalan penyimpanan parsial tidak dapat dipastikan tercata
 
 1. Tombol backup mengirim snapshot lengkap melalui HTTP POST ke Google Apps Script:
    empat dataset utama dan 18 data master (22 tab), termasuk Master Fee SPG &
-   Supervisi serta Master Management Fee.
+   Supervisi serta Master Management Fee. Data Penjualan Event memakai penyimpanan
+   dan backup Supabase tersendiri, bukan tab Google Sheets ini.
 2. Tombol load menerima snapshot dari Sheet, menampilkan pratinjau, lalu menulisnya
    kembali ke CSV/Excel dan file master lokal. Bagian yang tidak ada pada snapshot
    lama dipertahankan.
@@ -173,22 +244,14 @@ Default Management Fee 10% untuk semua kondisi. Pilihan disimpan di
 `master_management_fee.json`, dimasukkan ke backup/restore Google Sheets dan
 Supabase, dan digunakan kembali setelah refresh atau reboot.
 
-### Password Admin
-
-Atur `ADMIN_PASSWORD` pada Streamlit secrets atau environment sebelum menjalankan
-aplikasi. Password admin bawaan tidak digunakan.
-
-```toml
-ADMIN_PASSWORD = "<strong-random-password>"
-```
-
 ### Backup Supabase
 
 1. Tombol **Backup ke Supabase** menyimpan snapshot ke tabel
    `public.app_backups` melalui Supabase REST API. Snapshot mencakup rekap laporan
    dan Supervisi, jadwal dan detail/auditnya, master Warkop/LKK, status kunjungan,
-   Master BUMO, stok, titik LKK terkunci, pengaturan geotag, data Event, foto SPG,
-   hak akses, GeoJSON, serta seluruh master dan konfigurasi. Snapshot baru memiliki
+   Master BUMO, stok, titik LKK terkunci, pengaturan geotag, foto SPG, hak akses,
+   GeoJSON, serta seluruh master dan konfigurasi. Data Event tidak masuk ke snapshot
+   ini. Snapshot baru memiliki
    SHA-256 fingerprint; snapshot versi 1 yang lebih lama tanpa fingerprint tetap
    dapat dibaca.
 2. Buat tabel berikut di SQL Editor Supabase:
@@ -222,6 +285,13 @@ ADMIN_PASSWORD = "<strong-random-password>"
    **Data replace** untuk laporan/rekap/transaksi, atau **Merge** untuk menambahkan
    data tanpa menghapus lokal (data dengan identitas sama diambil dari snapshot).
    Restore memakai jurnal durable untuk rollback setelah kegagalan/crash.
+5. Saat proses aplikasi mulai, sistem mencoba memulihkan snapshot Supabase terbaru
+   satu kali per proses server. Setelah snapshot diterapkan, entry transaksi
+   `app_entries` yang lebih baru diputar ulang; transaksi lokal yang belum terkirim
+   tetap berada di journal/antrean sampai sinkronisasi berhasil.
+6. Perubahan file oleh Admin dapat memicu backup otomatis. Tetap gunakan **Backup ke
+   Supabase** sebelum pekerjaan pemulihan atau perubahan besar, lalu periksa waktu
+   backup terakhir.
 
 ### Undo / hapus tindakan Supervisi LKK
 
@@ -240,6 +310,9 @@ Sebelum tombol digunakan, terapkan migrasi
 [`supabase/migrations/202612220001_lkk_admin_delete_supervisor_action.sql`](supabase/migrations/202612220001_lkk_admin_delete_supervisor_action.sql)
 di Supabase SQL Editor. RPC penghapusan hanya dapat dipanggil dengan role
 `service_role`; aplikasi memakai `SUPABASE_KEY` yang disimpan di server.
+Permintaan REST untuk membaca data validasi LKK memakai secret
+`SUPABASE_VALIDATION_KEY`; pastikan key tersebut memiliki akses sesuai policy/RLS
+tabel validasi yang digunakan aplikasi.
 
 ### Sinkronisasi Entry SPG dan Supervisi
 
@@ -270,6 +343,27 @@ snapshot backup. Kunci service-role tetap hanya disimpan di Streamlit secrets at
 environment. Jika Supabase tidak tersedia, entry tetap tersimpan lokal dan menunggu
 pengiriman ulang; ID unik mencegah duplikasi saat pengiriman dicoba kembali.
 
+### Backup Penjualan Event
+
+Data Event tersimpan di `data_event.json` dan di-backup ke tabel terpisah,
+`public.app_event_backups`. Buat tabel ini di SQL Editor Supabase:
+
+```sql
+create table if not exists public.app_event_backups (
+    id bigint generated always as identity primary key,
+    created_at timestamptz not null default now(),
+    data jsonb not null
+);
+
+alter table public.app_event_backups enable row level security;
+```
+
+Backup otomatis dicoba setelah perubahan Event. Admin Event juga dapat memilih
+**Backup & load backup Supabase Event** untuk membuat backup atau memulihkan snapshot
+terbaru; pemulihan meminta konfirmasi karena mengganti seluruh data Event lokal.
+Backup Event memakai `SUPABASE_URL` dan `SUPABASE_KEY`, tetapi tidak tercampur
+dengan snapshot operasional reguler `public.app_backups`.
+
 ## Penyimpanan dan Entitas
 
 | Entitas | Sumber Penyimpanan |
@@ -285,6 +379,9 @@ pengiriman ulang; ID unik mencegah duplikasi saat pengiriman dicoba kembali.
 | Master target merek | `master_target_brand.json` |
 | Master kendaraan | `master_plat_kendaraan.json` |
 | Master Warkop/LKK | `WarkopLKK_Sudah_Validasi_Geotag.xlsx` |
+| Journal transaksi dan antrean sinkronisasi | `ayu_transaction_journal.sqlite3` dan `supabase_entry_sync_queue.json` |
+| Data Event | `data_event.json`; backup terpisah di `public.app_event_backups` |
+| Snapshot operasional dan entry transaksi | Supabase `public.app_backups` dan `public.app_entries` |
 
 Laporan konsumen memiliki data waktu, promotor/team, plat kendaraan, nama SPG,
 wilayah, kecamatan, warkop/LKK, konsumen, demografi, merek, jumlah bungkus,
@@ -306,13 +403,21 @@ Layanan Aplikasi/Pandas
   - analitik dan peta
   |
   v
-File-based Data Store
+Layanan Transaksi
+  - journal dan antrean lokal
+  - sinkronisasi entry ke Supabase
+  |
+  +--> File-based Data Store
   - CSV
   - XLSX
   - JSON
-  | \
-  |  +--> Google Apps Script / Google Sheets (sinkronisasi opsional)
-  +-----> Supabase PostgreSQL (snapshot backup opsional)
+  |
+  +--> Supabase PostgreSQL
+  |     - app_entries (sinkronisasi transaksi)
+  |     - app_backups (snapshot operasional)
+  |     - app_event_backups (snapshot Event terpisah)
+  |
+  +--> Google Apps Script / Google Sheets (backup/load opsional)
 ```
 
 ## Keamanan dan Operasional
