@@ -1,8 +1,12 @@
+import io
 import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, patch
+
+import pandas as pd
+from openpyxl import load_workbook
 
 import reportspg
 
@@ -159,6 +163,87 @@ class LkkAdminActionDeleteTests(unittest.TestCase):
             blocker = reportspg._lkk_delete_report_blocker(report, history)
 
         self.assertEqual(blocker, "")
+
+    def test_deleting_applied_correction_restores_matching_master_coordinates(self):
+        city, district, name = "Surabaya", "Sukomanunggal", "Giras 73"
+        report = {
+            "id": "latest-report",
+            "lkk_id": reportspg._lkk_master_key(city, district, name),
+            "issue_type": "WRONG_COORDINATE",
+        }
+        history = [{
+            "lkk_id": report["lkk_id"],
+            "old_latitude": -7.272327,
+            "old_longitude": 112.705568,
+            "new_latitude": -7.270000,
+            "new_longitude": 112.700000,
+            "application_status": "APPLIED",
+            "applied_at": "2026-12-22T10:00:00+00:00",
+        }]
+        master = pd.DataFrame([{
+            "Kota": city,
+            "Kecamatan": district,
+            "Nama Warkop / LKK": name,
+            "Latitude": -7.270000,
+            "Longitude": 112.700000,
+        }])
+
+        with TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "master.xlsx"
+            path.write_bytes(b"previous-master")
+            with (
+                patch("reportspg.MASTER_LOKASI_FILE", str(path)),
+                patch("reportspg.load_master_lokasi_excel", return_value=master),
+                patch("reportspg.location_master_for_storage", side_effect=lambda frame: frame),
+            ):
+                new_contents, original_contents = (
+                    reportspg._lkk_prepare_master_changes_for_report_deletion(
+                        report, history
+                    )
+                )
+
+        self.assertEqual(original_contents[str(path)], b"previous-master")
+        restored = load_workbook(io.BytesIO(new_contents[str(path)]), data_only=True)
+        row = list(restored["Data LKK Rapih"].iter_rows(values_only=True))[1]
+        self.assertEqual(row[3], -7.272327)
+        self.assertEqual(row[4], 112.705568)
+
+    def test_deleting_applied_correction_preserves_unrelated_master_edit(self):
+        city, district, name = "Surabaya", "Sukomanunggal", "Giras 73"
+        report = {
+            "id": "latest-report",
+            "lkk_id": reportspg._lkk_master_key(city, district, name),
+            "issue_type": "WRONG_COORDINATE",
+        }
+        history = [{
+            "lkk_id": report["lkk_id"],
+            "old_latitude": -7.272327,
+            "old_longitude": 112.705568,
+            "new_latitude": -7.270000,
+            "new_longitude": 112.700000,
+            "application_status": "APPLIED",
+        }]
+        master = pd.DataFrame([{
+            "Kota": city,
+            "Kecamatan": district,
+            "Nama Warkop / LKK": name,
+            "Latitude": -7.275000,
+            "Longitude": 112.710000,
+        }])
+
+        with (
+            patch("reportspg.load_master_lokasi_excel", return_value=master),
+            patch("reportspg.location_master_for_storage") as storage,
+        ):
+            new_contents, original_contents = (
+                reportspg._lkk_prepare_master_changes_for_report_deletion(
+                    report, history
+                )
+            )
+
+        self.assertEqual(new_contents, {})
+        self.assertEqual(original_contents, {})
+        storage.assert_not_called()
 
     def test_delete_migration_is_atomic_and_service_role_only(self):
         migration = (

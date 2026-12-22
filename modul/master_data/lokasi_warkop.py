@@ -78,6 +78,63 @@ def _lkk_render_corrected_download():
                 key="lkk_download_master")
 
 
+def _build_warkop_management_view(df_master, df_status):
+    view = df_status.copy()
+    coordinates_by_key = {}
+    if df_master is not None and not df_master.empty:
+        for _, row in df_master.iterrows():
+            key = _warkop_status_key(
+                row.get("Kota"), row.get("Kecamatan"), row.get("Nama Warkop / LKK")
+            )
+            coordinates_by_key.setdefault(key, []).append(
+                (row.get("Latitude"), row.get("Longitude"))
+            )
+
+    used_coordinates = {}
+    latitudes, longitudes = [], []
+    for _, row in view.iterrows():
+        key = _warkop_status_key(
+            row.get("Kota"), row.get("Kecamatan"), row.get("Nama Warkop / LKK")
+        )
+        coordinate_index = used_coordinates.get(key, 0)
+        matches = coordinates_by_key.get(key, [])
+        latitude, longitude = (
+            matches[coordinate_index] if coordinate_index < len(matches) else (None, None)
+        )
+        used_coordinates[key] = coordinate_index + 1
+        latitudes.append(latitude)
+        longitudes.append(longitude)
+
+    view["Daerah"] = (
+        view["Kota"].fillna("").astype(str).str.strip()
+        + " — "
+        + view["Kecamatan"].fillna("").astype(str).str.strip()
+    )
+    view["Latitude"] = latitudes
+    view["Longitude"] = longitudes
+    columns = [
+        "Kota",
+        "Kecamatan",
+        "Daerah",
+        "Nama Warkop / LKK",
+        "Alamat Warkop / LKK",
+        "Latitude",
+        "Longitude",
+        "Status Kunjungan",
+    ]
+    return view[[column for column in columns if column in view.columns]]
+
+
+def _search_warkop_management_view(df, query):
+    query = str(query or "").strip()
+    if not query:
+        return df.copy()
+    matches = df["Nama Warkop / LKK"].astype("string").str.contains(
+        query, case=False, regex=False, na=False
+    )
+    return df.loc[matches].copy()
+
+
 def render_admin_lkk_followup():
     """Validasi laporan Supervisi dan titik operasional sementara."""
     with st.expander("🆕 Pengajuan LKK/Warkop baru", expanded=True):
@@ -328,11 +385,17 @@ def render_admin_locations():
 
     with tab_wrk_manage:
         st.markdown("#### Kelola & edit data warkop aktif")
-        st.caption("Filter berdasarkan Kota, Kecamatan, atau Status Kunjungan untuk mengubah atau menghapus titik warkop.")
+        st.caption(
+            "Cari nama Warkop/LKK dengan mengetik beberapa huruf, lalu filter wilayah "
+            "atau status. Daerah dan koordinat mengikuti data master."
+        )
         if df_warkop_view.empty:
             st.info("Belum ada data warkop aktif.")
         else:
-            col_f_k, col_f_kec, col_f_st = st.columns(3)
+            manage_view = _build_warkop_management_view(
+                df_lokasi_excel, df_warkop_view
+            )
+            col_f_k, col_f_kec, col_f_st, col_f_name = st.columns([1, 1, 1, 1.5])
             with col_f_k:
                 f_kota_opts = ["Semua Kota"] + sorted(df_warkop_view["Kota"].unique().tolist())
                 f_kota = st.selectbox("Filter Kota", options=f_kota_opts, key="wrk_manage_kota")
@@ -342,54 +405,77 @@ def render_admin_locations():
                 f_kec = st.selectbox("Filter Kecamatan", options=f_kec_opts, key="wrk_manage_kec")
             with col_f_st:
                 f_st = st.selectbox("Filter Status Kunjungan", options=["Semua Status"] + VISIT_STATUS_OPTIONS, key="wrk_manage_status")
+            with col_f_name:
+                f_name = st.text_input(
+                    "Cari Nama Warkop / LKK",
+                    placeholder="Ketik beberapa huruf...",
+                    key="wrk_manage_name_search",
+                )
 
-            filtered_manage_df = df_after_kota.copy()
+            filtered_manage_df = (
+                manage_view[manage_view["Kota"] == f_kota].copy()
+                if f_kota != "Semua Kota"
+                else manage_view.copy()
+            )
             if f_kec != "Semua Kecamatan":
                 filtered_manage_df = filtered_manage_df[filtered_manage_df["Kecamatan"] == f_kec]
             if f_st != "Semua Status":
                 filtered_manage_df = filtered_manage_df[filtered_manage_df["Status Kunjungan"] == f_st]
+            filtered_manage_df = _search_warkop_management_view(
+                filtered_manage_df, f_name
+            )
 
             st.markdown(f"**{len(filtered_manage_df)} titik warkop ditampilkan**")
-            edited_wrk_df = st.data_editor(
-                filtered_manage_df,
-                width="stretch",
-                hide_index=True,
-                column_config={
-                    "Status Kunjungan": st.column_config.SelectboxColumn(
-                        "Status Kunjungan",
-                        options=VISIT_STATUS_OPTIONS,
-                        required=True,
-                    )
-                },
-                key="editor_excel_warkop_terstruktur",
-            )
-            if st.button("💾 Simpan Perubahan Tabel Warkop", type="primary", key="btn_save_wrk_table"):
-                kota_col_name = next((c for c in df_lokasi_excel.columns if "kota" in c.lower()), "Kota")
-                kec_col_name = next((c for c in df_lokasi_excel.columns if "kec" in c.lower() or "wilayah" in c.lower()), "Kecamatan")
-                warkop_col_name = next((c for c in df_lokasi_excel.columns if "warkop" in c.lower() or "lkk" in c.lower() or "nama" in c.lower()), "Nama Warkop / LKK")
-                alamat_col_name = next((c for c in df_lokasi_excel.columns if "alamat" in c.lower() or "address" in c.lower()), "Alamat Warkop / LKK")
+            if filtered_manage_df.empty:
+                st.info("Tidak ada Warkop/LKK yang cocok dengan pencarian dan filter.")
+            else:
+                edited_wrk_df = st.data_editor(
+                    filtered_manage_df,
+                    width="stretch",
+                    hide_index=True,
+                    disabled=["Daerah", "Latitude", "Longitude"],
+                    column_config={
+                        "Latitude": st.column_config.NumberColumn(
+                            "Latitude", format="%.6f"
+                        ),
+                        "Longitude": st.column_config.NumberColumn(
+                            "Longitude", format="%.6f"
+                        ),
+                        "Status Kunjungan": st.column_config.SelectboxColumn(
+                            "Status Kunjungan",
+                            options=VISIT_STATUS_OPTIONS,
+                            required=True,
+                        ),
+                    },
+                    key="editor_excel_warkop_terstruktur",
+                )
+                if st.button("💾 Simpan Perubahan Tabel Warkop", type="primary", key="btn_save_wrk_table"):
+                    kota_col_name = next((c for c in df_lokasi_excel.columns if "kota" in c.lower()), "Kota")
+                    kec_col_name = next((c for c in df_lokasi_excel.columns if "kec" in c.lower() or "wilayah" in c.lower()), "Kecamatan")
+                    warkop_col_name = next((c for c in df_lokasi_excel.columns if "warkop" in c.lower() or "lkk" in c.lower() or "nama" in c.lower()), "Nama Warkop / LKK")
+                    alamat_col_name = next((c for c in df_lokasi_excel.columns if "alamat" in c.lower() or "address" in c.lower()), "Alamat Warkop / LKK")
 
-                updated_lokasi = df_lokasi_excel.copy()
-                for _, er in edited_wrk_df.iterrows():
-                    k_v = str(er.get("Kota", "")).strip()
-                    kc_v = str(er.get("Kecamatan", "")).strip()
-                    w_v = str(er.get("Nama Warkop / LKK", "")).strip()
-                    a_v = str(er.get("Alamat Warkop / LKK", "-")).strip() or "-"
-                    st_v = str(er.get("Status Kunjungan", VISIT_STATUS_WAJIB)).strip()
-                    if not w_v:
-                        continue
-                    status_map_current[_warkop_status_key(k_v, kc_v, w_v)] = st_v
-                    m_idx = updated_lokasi[
-                        updated_lokasi[kec_col_name].astype(str).str.strip().str.casefold().eq(kc_v.casefold())
-                        & updated_lokasi[warkop_col_name].astype(str).str.strip().str.casefold().eq(w_v.casefold())
-                    ].index
-                    if len(m_idx) > 0:
-                        updated_lokasi.at[m_idx[0], kota_col_name] = k_v
-                        updated_lokasi.at[m_idx[0], alamat_col_name] = a_v
+                    updated_lokasi = df_lokasi_excel.copy()
+                    for _, er in edited_wrk_df.iterrows():
+                        k_v = str(er.get("Kota", "")).strip()
+                        kc_v = str(er.get("Kecamatan", "")).strip()
+                        w_v = str(er.get("Nama Warkop / LKK", "")).strip()
+                        a_v = str(er.get("Alamat Warkop / LKK", "-")).strip() or "-"
+                        st_v = str(er.get("Status Kunjungan", VISIT_STATUS_WAJIB)).strip()
+                        if not w_v:
+                            continue
+                        status_map_current[_warkop_status_key(k_v, kc_v, w_v)] = st_v
+                        m_idx = updated_lokasi[
+                            updated_lokasi[kec_col_name].astype(str).str.strip().str.casefold().eq(kc_v.casefold())
+                            & updated_lokasi[warkop_col_name].astype(str).str.strip().str.casefold().eq(w_v.casefold())
+                        ].index
+                        if len(m_idx) > 0:
+                            updated_lokasi.at[m_idx[0], kota_col_name] = k_v
+                            updated_lokasi.at[m_idx[0], alamat_col_name] = a_v
 
-                if save_master_lokasi_excel(updated_lokasi) and save_warkop_visit_status_map(status_map_current):
-                    st.success("✅ Perubahan data warkop dan status Wajib / Opsional berhasil disimpan!")
-                    st.rerun()
+                    if save_master_lokasi_excel(updated_lokasi) and save_warkop_visit_status_map(status_map_current):
+                        st.success("✅ Perubahan data warkop dan status Wajib / Opsional berhasil disimpan!")
+                        st.rerun()
 
     with tab_wrk_audit:
         st.markdown("#### Kontrol Koordinat Warkop/LKK terhadap Poligon Kecamatan")

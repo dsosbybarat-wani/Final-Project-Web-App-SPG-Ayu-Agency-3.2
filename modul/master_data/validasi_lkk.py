@@ -238,28 +238,98 @@ def render_admin_lkk_validation():
         st.rerun()
 
 
-def _lkk_delete_master_files_for_new_report(report):
-    if report.get("issue_type") != "NEW_LKK" or report.get("status") != "APPROVED":
+def _lkk_prepare_master_changes_for_report_deletion(report, report_history=()):
+    delete_new_lkk = (
+        report.get("issue_type") == "NEW_LKK"
+        and report.get("status") == "APPROVED"
+    )
+    applied_history = [
+        row for row in report_history
+        if row.get("application_status") == "APPLIED"
+    ]
+    if not delete_new_lkk and not applied_history:
         return {}, {}
 
     normalize = lambda value: " ".join(str(value or "").strip().casefold().split())
     master = load_master_lokasi_excel(apply_corrections=False)
-    mask = (
-        master["Kota"].map(normalize).eq(normalize(report.get("kota")))
-        & master["Kecamatan"].map(normalize).eq(normalize(report.get("kecamatan")))
-        & master["Nama Warkop / LKK"].map(normalize).eq(normalize(report.get("lkk_name")))
-    )
-    matching = master.index[mask]
-    if len(matching) > 1:
-        raise RuntimeError("Nama LKK baru ditemukan lebih dari sekali di master; tidak dihapus.")
-
     new_contents = {}
     original_contents = {}
-    if len(matching) == 1:
+    master_changed = False
+
+    if delete_new_lkk:
+        mask = (
+            master["Kota"].map(normalize).eq(normalize(report.get("kota")))
+            & master["Kecamatan"].map(normalize).eq(normalize(report.get("kecamatan")))
+            & master["Nama Warkop / LKK"].map(normalize).eq(normalize(report.get("lkk_name")))
+        )
+        matching = master.index[mask]
+        if len(matching) > 1:
+            raise RuntimeError("Nama LKK baru ditemukan lebih dari sekali di master; tidak dihapus.")
+        if len(matching) == 1:
+            master = master.drop(index=matching[0])
+            master_changed = True
+    elif applied_history:
+        required = {"Kota", "Kecamatan", "Nama Warkop / LKK", "Latitude", "Longitude"}
+        if master.empty or not required.issubset(master.columns):
+            raise RuntimeError(
+                "Master Warkop tidak dapat diverifikasi; riwayat koreksi tidak dihapus."
+            )
+        lkk_id = str(report.get("lkk_id") or applied_history[0].get("lkk_id") or "")
+        keys = [
+            _lkk_master_key(city, district, name)
+            for city, district, name in zip(
+                master["Kota"], master["Kecamatan"], master["Nama Warkop / LKK"]
+            )
+        ]
+        matching = master.index[[key == lkk_id for key in keys]]
+        if len(matching) != 1:
+            raise RuntimeError(
+                "Titik koreksi tidak ditemukan secara unik di master; riwayat tidak dihapus."
+            )
+
+        import math
+
+        idx = matching[0]
+        latitude = _normalize_map_coordinate(master.at[idx, "Latitude"], "latitude")
+        longitude = _normalize_map_coordinate(master.at[idx, "Longitude"], "longitude")
+        for row in sorted(
+            applied_history,
+            key=lambda item: str(item.get("applied_at") or ""),
+            reverse=True,
+        ):
+            if row.get("old_latitude") is None or row.get("old_longitude") is None:
+                raise RuntimeError(
+                    "Koordinat sebelum koreksi tidak tersedia; riwayat tidak dihapus."
+                )
+            if row.get("new_latitude") is None or row.get("new_longitude") is None:
+                raise RuntimeError(
+                    "Koordinat hasil koreksi tidak tersedia; riwayat tidak dihapus."
+                )
+            old_latitude = float(row["old_latitude"])
+            old_longitude = float(row["old_longitude"])
+            new_latitude = float(row["new_latitude"])
+            new_longitude = float(row["new_longitude"])
+            if not all(map(math.isfinite, (
+                latitude, longitude, old_latitude, old_longitude,
+                new_latitude, new_longitude,
+            ))):
+                raise RuntimeError(
+                    "Koordinat master atau riwayat tidak valid; riwayat tidak dihapus."
+                )
+            if (
+                abs(latitude - new_latitude) < 1e-6
+                and abs(longitude - new_longitude) < 1e-6
+            ):
+                latitude, longitude = old_latitude, old_longitude
+                master.at[idx, "Latitude"] = latitude
+                master.at[idx, "Longitude"] = longitude
+                master_changed = True
+
+    if master_changed:
         path = MASTER_LOKASI_FILE
         with open(path, "rb") as source:
             original_contents[path] = source.read()
-        updated_master = location_master_for_storage(master.drop(index=matching[0]))
+        updated_master = location_master_for_storage(master)
         buffer = BytesIO()
         with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
             updated_master.to_excel(writer, index=False, sheet_name="Data LKK Rapih")
@@ -333,7 +403,13 @@ def _lkk_delete_supervisor_report(report, report_history):
     if blocker:
         raise RuntimeError(blocker)
 
-    new_contents, original_contents = _lkk_delete_master_files_for_new_report(report)
+    new_contents, original_contents = _lkk_prepare_master_changes_for_report_deletion(
+        report, report_history
+    )
+    restore_master_coordinates = (
+        report.get("issue_type") != "NEW_LKK"
+        and MASTER_LOKASI_FILE in new_contents
+    )
     if new_contents:
         restore_files_with_rollback(new_contents)
         st.cache_data.clear()
@@ -370,6 +446,8 @@ def _lkk_delete_supervisor_report(report, report_history):
             )
         except Exception as exc:
             result["lock_cleanup_error"] = str(exc)
+    if restore_master_coordinates:
+        result["restored_master_coordinates"] = True
     st.cache_data.clear()
     _lkk_fetch_corrections.clear()
     return result
@@ -473,7 +551,10 @@ def render_admin_supervisor_action_cleanup():
                             "berhasil diperbarui. Periksa koneksi lalu gunakan Backup ke Supabase."
                         )
                     if backup_ok and not delete_result.get("lock_cleanup_error"):
-                        st.success("Tindakan Supervisi dan riwayat terkait berhasil dihapus.")
+                        message = "Tindakan Supervisi dan riwayat terkait berhasil dihapus."
+                        if delete_result.get("restored_master_coordinates"):
+                            message += " Koordinat master dikembalikan ke nilai sebelum koreksi."
+                        st.success(message)
                     st.rerun()
         elif not reports_load_failed:
             st.info("Tidak ada laporan Supervisi yang dapat dihapus.")
