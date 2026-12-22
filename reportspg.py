@@ -5393,9 +5393,86 @@ def render_admin_dashboard():
 # ADMIN: MASTER WARKOP DAN STATUS KUNJUNGAN
 # ====================================================
 # Source: pages/admin/locations.py
+def _lkk_build_corrected_workbook(path, corrections):
+    """Salinan Excel master dengan koreksi; sheet, kolom, dan format lain dipertahankan."""
+    from io import BytesIO
+    from openpyxl import load_workbook
+
+    wb = load_workbook(path)
+    ws = wb["Data LKK Rapih"] if "Data LKK Rapih" in wb.sheetnames else wb.worksheets[0]
+    headers = {str(c.value or "").strip().casefold(): c.column for c in ws[1]}
+
+    def column(*exact, contains=()):
+        for h in exact:
+            if h in headers:
+                return headers[h]
+        return next((i for h, i in headers.items()
+                     if "alamat" not in h and any(x in h for x in contains)), None)
+
+    c_city = column("kota", contains=("kota",))
+    c_district = column("kecamatan", contains=("kecamatan", "wilayah", "sektor"))
+    c_name = column("nama warkop / lkk", "nama lkk (rapih)", "nama lkk", contains=("warkop", "lkk", "nama"))
+    c_lat = column("latitude", contains=("latitude",))
+    c_lon = column("longitude", contains=("longitude",))
+    if not all((c_city, c_district, c_name, c_lat, c_lon)):
+        raise RuntimeError("Kolom Kota/Kecamatan/Nama/Latitude/Longitude tidak dikenali")
+
+    rows_by_key = {}
+    for r in range(2, ws.max_row + 1):
+        key = _lkk_master_key(ws.cell(r, c_city).value, ws.cell(r, c_district).value, ws.cell(r, c_name).value)
+        rows_by_key.setdefault(key, []).append(r)
+
+    final = {}  # koreksi berurutan; yang terakhir menang
+    for item in corrections:
+        if item.get("old_latitude") is None or item.get("old_longitude") is None:
+            continue
+        for r in rows_by_key.get(str(item["lkk_id"]), []):
+            lat = _normalize_map_coordinate(ws.cell(r, c_lat).value, "latitude")
+            lon = _normalize_map_coordinate(ws.cell(r, c_lon).value, "longitude")
+            if (abs(lat - float(item["old_latitude"])) < 1e-6
+                    and abs(lon - float(item["old_longitude"])) < 1e-6):
+                ws.cell(r, c_lat).value = float(item["new_latitude"])
+                ws.cell(r, c_lon).value = float(item["new_longitude"])
+                final[r] = {"Warkop": ws.cell(r, c_name).value, "Kecamatan": ws.cell(r, c_district).value,
+                            "Latitude baru": float(item["new_latitude"]),
+                            "Longitude baru": float(item["new_longitude"])}
+    out = BytesIO()
+    wb.save(out)
+    return out.getvalue(), list(final.values())
+
+
+def _lkk_render_corrected_download():
+    if not st.session_state.get("admin_logged_in"):
+        return
+    with st.expander("⬇️ Unduh Master Terkoreksi", expanded=False):
+        st.caption("Membuat salinan Excel master berisi koreksi yang sudah disetujui. File di aplikasi tidak diubah.")
+        if st.button("Siapkan file", key="lkk_prepare_master"):
+            try:
+                corrections = _lkk_validation_request("lkk_coordinate_history", params={
+                    "select": "lkk_id,old_latitude,old_longitude,new_latitude,new_longitude",
+                    "application_status": "eq.APPLIED", "order": "applied_at.asc", "limit": "1000"})
+                st.session_state["lkk_master_file"] = _lkk_build_corrected_workbook(
+                    MASTER_LOKASI_FILE, corrections)
+            except Exception as exc:
+                st.session_state.pop("lkk_master_file", None)
+                st.error(f"File belum dapat dibuat: {exc}")
+        if "lkk_master_file" in st.session_state:
+            data, changed = st.session_state["lkk_master_file"]
+            if changed:
+                st.write(f"**{len(changed)} Warkop** diperbarui dalam file ini:")
+                st.dataframe(pd.DataFrame(changed), hide_index=True)
+            else:
+                st.info("Tidak ada perubahan: koreksi sudah ada di Excel, atau belum ada yang diterapkan.")
+            st.download_button("⬇️ Unduh Excel", data=data, file_name=os.path.basename(MASTER_LOKASI_FILE),
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key="lkk_download_master")
+
+
 def render_admin_locations():
     st.markdown("## 📍 Entry & Pengaturan Warkop Wajib / Tidak Wajib Kunjung")
     st.caption("Selaras dengan **Jadwal SPG**: pilih tanggal & jadwal aktif (Team — Kota / Sektor Kecamatan) untuk melihat daftar warkop yang bisa dikunjungi lalu tentukan mana yang **Wajib Kunjung** dan **Opsional**.")
+
+    _lkk_render_corrected_download()
 
     df_lokasi_excel = load_master_lokasi_excel()
     status_map_current = load_warkop_visit_status_map()
