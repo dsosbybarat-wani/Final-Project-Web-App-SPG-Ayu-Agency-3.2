@@ -914,6 +914,47 @@ def save_supervisi_database(df):
         write_dataframe_atomic(df, DB_SUPERVISI_KONTAK_FILE)
 
 
+# --- Koreksi koordinat master yang disetujui Admin (disimpan di Supabase, tahan reboot) ---
+@st.cache_data(ttl=60, show_spinner=False)
+def _lkk_fetch_corrections():
+    try:
+        return _lkk_validation_request("lkk_coordinate_history", params={
+            "select": "lkk_id,old_latitude,old_longitude,new_latitude,new_longitude",
+            "application_status": "eq.APPLIED", "order": "applied_at.asc", "limit": "1000"})
+    except Exception:
+        return []
+
+
+def _lkk_overlay_corrections(df, name_col="Nama Warkop / LKK"):
+    """Timpa koordinat hanya jika nilai di Excel masih sama dengan koordinat lama.
+
+    Edit manual di Master Lokasi karena itu tetap diutamakan.
+    """
+    try:
+        rows = _lkk_fetch_corrections()
+        kec_col = "Kecamatan" if "Kecamatan" in df.columns else "Sektor"
+        if not rows or df.empty or not {"Kota", kec_col, name_col, "Latitude", "Longitude"}.issubset(df.columns):
+            return df
+        keys = pd.Series([_lkk_master_key(a, b, c) for a, b, c in
+                          zip(df["Kota"], df[kec_col], df[name_col])], index=df.index)
+        df = df.copy()
+        for row in rows:
+            if row.get("old_latitude") is None or row.get("old_longitude") is None:
+                continue
+            for idx in keys.index[keys == str(row["lkk_id"])]:
+                lat = _normalize_map_coordinate(df.at[idx, "Latitude"], "latitude")
+                lon = _normalize_map_coordinate(df.at[idx, "Longitude"], "longitude")
+                if (abs(lat - float(row["old_latitude"])) < 1e-6
+                        and abs(lon - float(row["old_longitude"])) < 1e-6):
+                    for col, value in (("Latitude", row["new_latitude"]), ("Longitude", row["new_longitude"])):
+                        if df[col].dtype.kind != "f":
+                            df[col] = df[col].astype(object)
+                        df.at[idx, col] = float(value)
+        return df
+    except Exception:
+        return df
+
+
 def load_master_lokasi_excel():
     path = MASTER_LOKASI_FILE
     if os.path.exists(path):
@@ -938,7 +979,7 @@ def load_master_lokasi_excel():
         )
         df = df[valid_name & valid_district].copy()
 
-        return df.reset_index(drop=True)
+        return _lkk_overlay_corrections(df.reset_index(drop=True))
 
     st.error(f"File {path} tidak ditemukan di root project.")
     return pd.DataFrame(columns=["Kota", "Kecamatan", "Nama Warkop / LKK", "Alamat Warkop / LKK"])
@@ -6241,10 +6282,10 @@ def render_admin_map():
             st.warning("Titik sementara belum dapat ditampilkan: " + str(exc))
 
     df_peta_all = load_admin_dashboard_sales()
-    df_warkop_supervisi_lookup = _load_warkop_titik_cached(
+    df_warkop_supervisi_lookup = _lkk_overlay_corrections(_load_warkop_titik_cached(
         WARKOP_GEOJSON_FILE,
         _file_mtime(WARKOP_GEOJSON_FILE),
-    )
+    ), name_col="Nama")
     locked_points_state = load_locked_lkk_points()
     df_supervisi_all = _prepare_supervisi_lock_map_points(
         locked_points_state,
@@ -6486,10 +6527,10 @@ def render_admin_map():
     # ============================================================
     # LAYER MASTER TITIK WARKOP (tidak dibatasi oleh jadwal team/tanggal)
     # ============================================================
-    df_warkop_titik = _load_warkop_titik_cached(
+    df_warkop_titik = _lkk_overlay_corrections(_load_warkop_titik_cached(
         WARKOP_GEOJSON_FILE,
         _file_mtime(WARKOP_GEOJSON_FILE),
-    ).copy()
+    ), name_col="Nama").copy()
     df_warkop_search = df_warkop_titik.copy()
 
     df_warkop_titik = _filter_warkop_map_points(
@@ -15167,6 +15208,59 @@ def _lkk_review_mismatch_rpc(report, decision, master_status, admin, note, lat, 
         raise RuntimeError("Keputusan belum dapat dikonfirmasi. Periksa status laporan sebelum mengulang.") from None
 
 
+def _lkk_render_apply_correction(report, history):
+    import math
+    rid = report["id"]
+    if report["status"] == "CLOSED" and history and history[-1].get("master_validation_status") == "CORRECTED":
+        st.success("🔵 Koordinat dari laporan ini sudah diterapkan ke master.")
+        return
+    if report["status"] != "APPROVED":
+        return
+    st.markdown("#### 🛠️ Terapkan ke master")
+    proposed = history[-1] if history else {}
+    has_proposal = proposed.get("proposed_latitude") is not None
+    lat = float(proposed["proposed_latitude"] if has_proposal else report["gps_latitude"])
+    lon = float(proposed["proposed_longitude"] if has_proposal else report["gps_longitude"])
+
+    master = load_master_lokasi_excel()
+    keys = [_lkk_master_key(a, b, c) for a, b, c in
+            zip(master["Kota"], master["Kecamatan"], master["Nama Warkop / LKK"])]
+    found = master[[k == str(report["lkk_id"]) for k in keys]]
+    if len(found) != 1:
+        st.error("Warkop tidak ditemukan atau ganda di master. Rapikan lewat menu Master Lokasi.")
+        return
+    old_lat = _normalize_map_coordinate(found.iloc[0]["Latitude"], "latitude")
+    old_lon = _normalize_map_coordinate(found.iloc[0]["Longitude"], "longitude")
+    if not (math.isfinite(old_lat) and math.isfinite(old_lon)):
+        st.error("Koordinat master kosong. Isi dahulu lewat menu Master Lokasi.")
+        return
+
+    st.write(f"**Koordinat sekarang:** {old_lat:.6f}, {old_lon:.6f}")
+    st.write(f"**Koordinat baru ({'usulan Admin' if has_proposal else 'GPS laporan'}):** {lat:.6f}, {lon:.6f}")
+    st.write(f"**Pergeseran:** {_lkk_distance_m(old_lat, old_lon, lat, lon):.0f} meter")
+    if is_point_within_kecamatan(report["kecamatan"], lat, lon) is not True:
+        st.error("Koordinat baru tidak terverifikasi berada di kecamatan ini. Master tidak diubah.")
+        return
+    st.warning("Penilaian GPS transaksi lama di Warkop ini akan ikut dihitung dengan koordinat baru.")
+    sure = st.checkbox("Saya sudah memeriksa titik baru di peta", key=f"lkk_sure_{rid}")
+    if st.button("Terapkan ke master", type="primary", disabled=not sure, key=f"lkk_apply_{rid}"):
+        admin = str(st.session_state.get("admin_name") or st.session_state.get("username") or "Admin")
+        url = _get_streamlit_secret("SUPABASE_URL") or os.environ.get("SUPABASE_URL")
+        key = _get_streamlit_secret("SUPABASE_VALIDATION_KEY") or os.environ.get("SUPABASE_VALIDATION_KEY")
+        try:
+            response = requests.post(url.rstrip("/") + "/rest/v1/rpc/lkk_apply_correction_atomic",
+                headers={"apikey": key, "Authorization": "Bearer " + key, "Content-Type": "application/json"},
+                json={"p_report_id": rid, "p_admin_id": admin, "p_admin_name": admin,
+                      "p_note": "Koordinat baru diterapkan ke master",
+                      "p_old_latitude": old_lat, "p_old_longitude": old_lon}, timeout=20)
+            response.raise_for_status()
+        except requests.RequestException:
+            st.error("Belum dapat dikonfirmasi. Periksa status laporan sebelum mengulang.")
+        else:
+            _lkk_fetch_corrections.clear()
+            st.rerun()
+
+
 def render_admin_lkk_mismatch():
     import pydeck as pdk
     if not st.session_state.get("admin_logged_in"):
@@ -15269,6 +15363,8 @@ def render_admin_lkk_mismatch():
                     st.error(str(exc))
                 else:
                     st.rerun()
+
+    _lkk_render_apply_correction(report, history)
 
     st.markdown("#### 📜 Riwayat validasi")
     if not history:
