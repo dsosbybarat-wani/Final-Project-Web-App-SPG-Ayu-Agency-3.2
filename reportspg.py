@@ -5468,6 +5468,44 @@ def _lkk_render_corrected_download():
                 key="lkk_download_master")
 
 
+def render_admin_lkk_followup():
+    """Validasi laporan Supervisi dan titik operasional sementara."""
+    with st.expander("📍 Validasi koordinat master (laporan Supervisi)", expanded=False):
+        render_admin_lkk_mismatch()
+
+    with st.expander("Titik operasional sementara (Supabase)", expanded=False):
+        try:
+            temporary = _lkk_validation_request("lkk_operational_points", params={
+                "select":"lkk_name,kecamatan,kota,latitude,longitude,validation_status,captured_at",
+                "order":"captured_at.desc", "limit":"1000"})
+            if temporary:
+                st.dataframe(pd.DataFrame(temporary), hide_index=True, width="stretch")
+                st.map(pd.DataFrame(temporary).rename(columns={"latitude":"lat","longitude":"lon"})[["lat","lon"]])
+                master_lkk = load_master_lokasi_excel()
+                anomalies = []
+                if master_lkk is not None and not master_lkk.empty:
+                    norm = lambda v: " ".join(str(v or "").strip().casefold().split())
+                    for pt in temporary:
+                        rows = master_lkk.loc[(master_lkk["Nama Warkop / LKK"].map(norm)==norm(pt["lkk_name"])) &
+                            (master_lkk["Kecamatan"].map(norm)==norm(pt["kecamatan"]))]
+                        if len(rows)==1:
+                            m = rows.iloc[0]
+                            try:
+                                dist = _lkk_distance_m(float(pt["latitude"]),float(pt["longitude"]),float(m["Latitude"]),float(m["Longitude"]))
+                                anomalies.append({"LKK":pt["lkk_name"],"Kecamatan":pt["kecamatan"],
+                                    "Jarak_Master_m":round(dist,1),"Anomali_100m":dist>100,
+                                    "Status":pt["validation_status"]})
+                            except (ValueError,TypeError):
+                                continue
+                if anomalies:
+                    st.markdown("**Selisih titik operasional terhadap master (lebih dari 100 m = anomali)**")
+                    st.dataframe(pd.DataFrame(anomalies), hide_index=True, width="stretch")
+            else:
+                st.info("Belum ada titik sementara")
+        except Exception as exc:
+            st.warning("Titik sementara belum dapat ditampilkan: " + str(exc))
+
+
 def render_admin_locations():
     st.markdown("## 📍 Entry & Pengaturan Warkop Wajib / Tidak Wajib Kunjung")
     st.caption("Selaras dengan **Jadwal SPG**: pilih tanggal & jadwal aktif (Team — Kota / Sektor Kecamatan) untuk melihat daftar warkop yang bisa dikunjungi lalu tentukan mana yang **Wajib Kunjung** dan **Opsional**.")
@@ -5494,6 +5532,7 @@ def render_admin_locations():
         tab_wrk_manage,
         tab_wrk_audit,
         tab_wrk_excel,
+        tab_wrk_validasi,
     ) = st.tabs(
         [
             "🗓️ Pengaturan per Jadwal SPG",
@@ -5501,8 +5540,12 @@ def render_admin_locations():
             "✏️ Kelola Warkop Aktif",
             "🗺️ Kontrol Geotag vs Poligon",
             "📥 Download / Upload Excel",
+            "📍 Validasi Koordinat",
         ]
     )
+
+    with tab_wrk_validasi:
+        render_admin_lkk_followup()
 
     with tab_wrk_jadwal:
         st.markdown("#### Pilih Tanggal & Jadwal SPG Aktif")
@@ -6323,40 +6366,6 @@ def render_admin_map():
         "berdasarkan filter Team SPG, Nama SPG, dan Tanggal."
     )
 
-    with st.expander("📍 Validasi koordinat master (laporan Supervisi)", expanded=False):
-        render_admin_lkk_mismatch()
-
-    with st.expander("Titik operasional sementara (Supabase)", expanded=False):
-        try:
-            temporary = _lkk_validation_request("lkk_operational_points", params={
-                "select":"lkk_name,kecamatan,kota,latitude,longitude,validation_status,captured_at",
-                "order":"captured_at.desc", "limit":"1000"})
-            if temporary:
-                st.dataframe(pd.DataFrame(temporary), hide_index=True, width="stretch")
-                st.map(pd.DataFrame(temporary).rename(columns={"latitude":"lat","longitude":"lon"})[["lat","lon"]])
-                master_lkk = load_master_lokasi_excel()
-                anomalies = []
-                if master_lkk is not None and not master_lkk.empty:
-                    norm = lambda v: " ".join(str(v or "").strip().casefold().split())
-                    for pt in temporary:
-                        rows = master_lkk.loc[(master_lkk["Nama Warkop / LKK"].map(norm)==norm(pt["lkk_name"])) &
-                            (master_lkk["Kecamatan"].map(norm)==norm(pt["kecamatan"]))]
-                        if len(rows)==1:
-                            m = rows.iloc[0]
-                            try:
-                                dist = _lkk_distance_m(float(pt["latitude"]),float(pt["longitude"]),float(m["Latitude"]),float(m["Longitude"]))
-                                anomalies.append({"LKK":pt["lkk_name"],"Kecamatan":pt["kecamatan"],
-                                    "Jarak_Master_m":round(dist,1),"Anomali_100m":dist>100,
-                                    "Status":pt["validation_status"]})
-                            except (ValueError,TypeError):
-                                continue
-                if anomalies:
-                    st.markdown("**Selisih titik operasional terhadap master (lebih dari 100 m = anomali)**")
-                    st.dataframe(pd.DataFrame(anomalies), hide_index=True, width="stretch")
-            else:
-                st.info("Belum ada titik sementara")
-        except Exception as exc:
-            st.warning("Titik sementara belum dapat ditampilkan: " + str(exc))
 
     df_peta_all = load_admin_dashboard_sales()
     df_warkop_supervisi_lookup = _lkk_overlay_corrections(_load_warkop_titik_cached(
@@ -15229,14 +15238,27 @@ def render_lkk_mismatch_report(kota, kecamatan, nama, master_lat, master_lon,
             st.write(f"**GPS lapangan:** {user_lat:.6f}, {user_lon:.6f} (±{accuracy:.0f} m)")
             st.write("**Jarak ke master:** " + (f"{distance:.0f} meter" if has_master else "koordinat master kosong/ambigu"))
             st.caption("Berdirilah di lokasi Warkop saat mengirim. Laporan ini tidak mengubah check-in, master, atau penilaian SPG.")
+            # Di luar form agar kolom usulan langsung muncul saat jenis dipilih.
+            issue = st.selectbox("Jenis ketidaksesuaian", list(_LKK_ISSUES), index=None,
+                                 format_func=_LKK_ISSUES.get, placeholder="Pilih jenis masalah",
+                                 key=f"lkk_issue_{lkk_id}")
+            revisi = issue == "WRONG_NAME_ADDRESS"
             with st.form(f"lkk_report_form_{lkk_id}"):
-                issue = st.selectbox("Jenis ketidaksesuaian", list(_LKK_ISSUES), index=None,
-                                     format_func=_LKK_ISSUES.get, placeholder="Pilih jenis masalah")
-                note = st.text_area("Catatan Supervisi (wajib)", max_chars=500)
+                new_name = new_address = ""
+                if revisi:
+                    _, _, row = _lkk_find_master_row(lkk_id)
+                    old_address = str(row["Alamat Warkop / LKK"]) if row is not None else ""
+                    new_name = st.text_input("Usulan nama", value=str(nama), max_chars=80,
+                                             key=f"lkk_newname_{lkk_id}").strip()
+                    new_address = st.text_input("Usulan alamat", value=old_address[:150], max_chars=150,
+                                                key=f"lkk_newaddr_{lkk_id}").strip()
+                note = st.text_area("Catatan Supervisi (wajib)", max_chars=200 if revisi else 500)
                 send = st.form_submit_button("📤 Kirim Laporan", type="primary")
             if send:
                 if not issue or not note.strip():
                     st.error("Jenis masalah dan catatan wajib diisi.")
+                elif revisi and not (new_name and new_address):
+                    st.error("Usulan nama dan alamat wajib diisi.")
                 else:
                     try:
                         _lkk_validation_request("lkk_validation_reports", "POST", {
@@ -15247,7 +15269,9 @@ def render_lkk_mismatch_report(kota, kecamatan, nama, master_lat, master_lon,
                             "gps_latitude": float(user_lat), "gps_longitude": float(user_lon),
                             "gps_accuracy_m": float(accuracy),
                             "distance_m": round(distance, 1) if has_master else None,
-                            "issue_type": issue, "supervisor_note": note.strip(), "status": "PENDING"})
+                            "issue_type": issue, "status": "PENDING",
+                            "supervisor_note": _lkk_pack_note(note.strip(), new_name, new_address)
+                                               if revisi else note.strip()})
                     except Exception:
                         st.error("Laporan belum terkirim. Muat ulang halaman untuk memeriksa apakah sudah ada laporan aktif.")
                     else:
@@ -15293,9 +15317,97 @@ def _lkk_review_mismatch_rpc(report, decision, master_status, admin, note, lat, 
         raise RuntimeError("Keputusan belum dapat dikonfirmasi. Periksa status laporan sebelum mengulang.") from None
 
 
+_LKK_NON_COORD = ("MOVED", "PERMANENTLY_CLOSED", "WRONG_NAME_ADDRESS")
+_LKK_NOTE_TAG = "\n[USULAN]"
+
+
+def _lkk_pack_note(note, name, address):
+    return note + _LKK_NOTE_TAG + json.dumps([name, address], ensure_ascii=False)
+
+
+def _lkk_unpack_note(value):
+    note, _, raw = str(value or "").partition(_LKK_NOTE_TAG)
+    try:
+        name, address = json.loads(raw)
+        return note, str(name).strip(), str(address).strip()
+    except (ValueError, TypeError):
+        return str(value or ""), "", ""
+
+
+def _lkk_find_master_row(lkk_id):
+    """Kembalikan (master, index, baris); baris None jika tidak ada atau ganda."""
+    master = load_master_lokasi_excel()
+    hits = [i for i, a, b, c in zip(master.index, master["Kota"], master["Kecamatan"],
+                                    master["Nama Warkop / LKK"])
+            if _lkk_master_key(a, b, c) == str(lkk_id)]
+    if len(hits) != 1:
+        return master, None, None
+    return master, hits[0], master.loc[hits[0]]
+
+
+def _lkk_render_master_change(report):
+    """Admin menghapus atau merevisi titik setelah laporan disetujui."""
+    if not st.session_state.get("admin_logged_in"):
+        return
+    flash = st.session_state.pop("lkk_master_flash", None)
+    if flash:
+        st.success(flash)
+    rid = report["id"]
+    rename = report.get("issue_type") == "WRONG_NAME_ADDRESS"
+    st.markdown("#### 🛠️ " + ("Perbarui nama/alamat di database" if rename else "Hapus titik dari database"))
+    master, idx, row = _lkk_find_master_row(report["lkk_id"])
+    if row is None:
+        st.info("Titik ini tidak ditemukan di master (sudah dihapus/diubah) atau datanya ganda.")
+        return
+    kota, kec, old_name = row["Kota"], row["Kecamatan"], row["Nama Warkop / LKK"]
+    st.write(f"**Data sekarang:** {old_name} — {row['Alamat Warkop / LKK']} ({kec}, {kota})")
+
+    if rename:
+        _, usul_nama, usul_alamat = _lkk_unpack_note(report.get("supervisor_note"))
+        new_name = st.text_input("Nama baru", value=usul_nama or old_name, key=f"lkk_ren_{rid}").strip()
+        new_address = st.text_input("Alamat baru", value=usul_alamat or row["Alamat Warkop / LKK"],
+                                    key=f"lkk_readdr_{rid}").strip()
+    sure = st.checkbox("Saya sudah memeriksa dan yakin", key=f"lkk_change_sure_{rid}")
+    label = "Simpan nama/alamat baru" if rename else "🗑️ Hapus titik"
+    if not st.button(label, type="primary", disabled=not sure, key=f"lkk_change_{rid}"):
+        return
+
+    status_map = load_warkop_visit_status_map()
+    old_key = _warkop_status_key(kota, kec, old_name)
+    if rename:
+        if not new_name or not new_address:
+            st.error("Nama dan alamat wajib diisi.")
+            return
+        new_key = _warkop_status_key(kota, kec, new_name)
+        others = master.drop(index=idx)
+        if any(_warkop_status_key(a, b, c) == new_key for a, b, c in
+               zip(others["Kota"], others["Kecamatan"], others["Nama Warkop / LKK"])):
+            st.error("Nama tersebut sudah dipakai titik lain di kecamatan ini.")
+            return
+        master.loc[idx, "Nama Warkop / LKK"] = new_name
+        master.loc[idx, "Alamat Warkop / LKK"] = new_address
+    else:
+        master = master.drop(index=idx)
+    if not save_master_lokasi_excel(master):
+        return
+    if old_key in status_map:
+        value = status_map.pop(old_key)
+        if rename:
+            status_map[new_key] = value
+        save_warkop_visit_status_map(status_map)
+    st.session_state["lkk_master_flash"] = "Database Warkop sudah diperbarui."
+    if trigger_auto_supabase_backup("Master Warkop"):
+        st.rerun()
+    st.success("Database Warkop sudah diperbarui, tetapi backup belum berhasil.")
+
+
 def _lkk_render_apply_correction(report, history):
     import math
     rid = report["id"]
+    if report.get("issue_type") in _LKK_NON_COORD:
+        if report["status"] == "APPROVED":
+            _lkk_render_master_change(report)
+        return
     if report["status"] == "CLOSED" and history and history[-1].get("master_validation_status") == "CORRECTED":
         st.success("🔵 Koordinat dari laporan ini sudah diterapkan ke master.")
         return
@@ -15498,12 +15610,16 @@ def render_admin_lkk_mismatch():
         "Warkop": report["lkk_name"], "Kecamatan": report["kecamatan"],
         "Pelapor": report.get("supervisor_name"), "Team": report.get("team_name"),
         "Jenis masalah": _LKK_ISSUES.get(report.get("issue_type"), report.get("issue_type")),
-        "Catatan Supervisi": report.get("supervisor_note"),
+        "Catatan Supervisi": _lkk_unpack_note(report.get("supervisor_note"))[0],
         "Jarak ke master (m)": report.get("distance_m"),
         "Akurasi GPS (m)": report.get("gps_accuracy_m"),
         "Status laporan": _LKK_REPORT_LABEL.get(report["status"], report["status"]),
         "Status master": _LKK_MASTER_LABEL.get(history[-1]["master_validation_status"]) if history else _LKK_MASTER_LABEL["UNVERIFIED"],
     })
+
+    _, usul_nama, usul_alamat = _lkk_unpack_note(report.get("supervisor_note"))
+    if usul_nama:
+        st.info(f"**Usulan nama:** {usul_nama}\n\n**Usulan alamat:** {usul_alamat}")
 
     points = [{"nama": "GPS laporan Supervisi", "lat": report["gps_latitude"],
                "lon": report["gps_longitude"], "color": [30, 110, 255]}]
@@ -15536,7 +15652,7 @@ def render_admin_lkk_mismatch():
                                      key=f"lkk_master_{rid}_{decision}")
         note = st.text_area("Catatan Admin (wajib)", key=f"lkk_note_{rid}")
         lat = lon = None
-        if decision == "APPROVED" and st.checkbox("Sertakan usulan koordinat baru", key=f"lkk_prop_{rid}"):
+        if decision == "APPROVED" and report.get("issue_type") not in _LKK_NON_COORD and st.checkbox("Sertakan usulan koordinat baru", key=f"lkk_prop_{rid}"):
             a, b = st.columns(2)
             lat = a.number_input("Latitude usulan", -90.0, 90.0, float(report["gps_latitude"]), format="%.6f", key=f"lkk_lat_{rid}")
             lon = b.number_input("Longitude usulan", -180.0, 180.0, float(report["gps_longitude"]), format="%.6f", key=f"lkk_lon_{rid}")
