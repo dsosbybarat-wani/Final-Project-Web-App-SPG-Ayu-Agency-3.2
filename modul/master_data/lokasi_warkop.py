@@ -118,6 +118,8 @@ def render_admin_lkk_followup():
         except Exception as exc:
             st.warning("Titik sementara belum dapat ditampilkan: " + str(exc))
 
+    render_admin_supervisor_action_cleanup()
+
 
 def render_admin_locations():
     st.markdown("## 📍 Entry & Pengaturan Warkop Wajib / Tidak Wajib Kunjung")

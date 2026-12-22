@@ -223,6 +223,22 @@ ADMIN_PASSWORD = "<strong-random-password>"
    data tanpa menghapus lokal (data dengan identitas sama diambil dari snapshot).
    Restore memakai jurnal durable untuk rollback setelah kegagalan/crash.
 
+### Undo / hapus tindakan Supervisi LKK
+
+Admin dapat membuka **Master Data → Lokasi Warkop → Validasi Koordinat →
+Undo / Hapus Tindakan Supervisi** untuk menghapus laporan Supervisi beserta
+review Admin dan riwayat koreksi koordinatnya, atau menghapus satu titik lock.
+Penghapusan permanen meminta konfirmasi. Jika koreksi koordinat yang dipilih
+bukan koreksi terakhir untuk LKK tersebut, hapus koreksi terbaru terlebih dahulu
+agar urutan koordinat tidak rusak. Menghapus pengajuan LKK baru yang sudah
+disetujui juga menghapus titik itu dari master, status kunjungan, dan lock terkait;
+data transaksi lama tidak ikut dihapus.
+
+Sebelum tombol digunakan, terapkan migrasi
+[`supabase/migrations/202612220001_lkk_admin_delete_supervisor_action.sql`](supabase/migrations/202612220001_lkk_admin_delete_supervisor_action.sql)
+di Supabase SQL Editor. RPC penghapusan hanya dapat dipanggil dengan role
+`service_role`; aplikasi memakai `SUPABASE_KEY` yang disimpan di server.
+
 ### Sinkronisasi Entry SPG dan Supervisi
 
 Entry baru penjualan SPG dan laporan Supervisi dikirim satu per satu ke

@@ -237,6 +237,296 @@ def render_admin_lkk_validation():
     if not approve or trigger_auto_supabase_backup("Master Warkop"):
         st.rerun()
 
+
+def _lkk_delete_master_files_for_new_report(report):
+    if report.get("issue_type") != "NEW_LKK" or report.get("status") != "APPROVED":
+        return {}, {}
+
+    normalize = lambda value: " ".join(str(value or "").strip().casefold().split())
+    master = load_master_lokasi_excel(apply_corrections=False)
+    mask = (
+        master["Kota"].map(normalize).eq(normalize(report.get("kota")))
+        & master["Kecamatan"].map(normalize).eq(normalize(report.get("kecamatan")))
+        & master["Nama Warkop / LKK"].map(normalize).eq(normalize(report.get("lkk_name")))
+    )
+    matching = master.index[mask]
+    if len(matching) > 1:
+        raise RuntimeError("Nama LKK baru ditemukan lebih dari sekali di master; tidak dihapus.")
+
+    new_contents = {}
+    original_contents = {}
+    if len(matching) == 1:
+        path = MASTER_LOKASI_FILE
+        with open(path, "rb") as source:
+            original_contents[path] = source.read()
+        updated_master = location_master_for_storage(master.drop(index=matching[0]))
+        buffer = BytesIO()
+        with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+            updated_master.to_excel(writer, index=False, sheet_name="Data LKK Rapih")
+        new_contents[path] = buffer.getvalue()
+
+    status_map = load_warkop_visit_status_map()
+    status_key = _warkop_status_key(
+        report.get("kota"), report.get("kecamatan"), report.get("lkk_name")
+    )
+    if status_key in status_map:
+        path = WARKOP_VISIT_STATUS_FILE
+        with open(path, "rb") as source:
+            original_contents[path] = source.read()
+        status_map.pop(status_key)
+        new_contents[path] = json.dumps(
+            status_map, ensure_ascii=False, indent=2
+        ).encode("utf-8")
+
+    return new_contents, original_contents
+
+
+def _lkk_delete_report_blocker(report, report_history):
+    if report.get("issue_type") == "NEW_LKK" and report.get("status") == "APPROVED":
+        related = _lkk_validation_request("lkk_validation_reports", params={
+            "select": "id",
+            "id": "neq." + str(report["id"]),
+            "kota": "eq." + str(report.get("kota") or ""),
+            "kecamatan": "eq." + str(report.get("kecamatan") or ""),
+            "lkk_name": "eq." + str(report.get("lkk_name") or ""),
+            "limit": "1",
+        })
+        if related:
+            return (
+                "Ada laporan Supervisi lain untuk titik ini. Hapus laporan terkait "
+                "terlebih dahulu sebelum menghapus titik dari master."
+            )
+    applied = [
+        row for row in report_history
+        if row.get("application_status") == "APPLIED"
+    ]
+    for row in applied:
+        latest = _lkk_validation_request("lkk_coordinate_history", params={
+            "select": "report_id,applied_at",
+            "lkk_id": "eq." + str(row.get("lkk_id") or report.get("lkk_id") or ""),
+            "application_status": "eq.APPLIED",
+            "order": "applied_at.desc",
+            "limit": "1",
+        })
+        if not latest:
+            return "Koreksi koordinat terbaru tidak dapat diverifikasi; penghapusan diblokir."
+        if latest and str(latest[0].get("report_id") or "") != str(report["id"]):
+            return (
+                "Ada koreksi koordinat yang lebih baru untuk titik ini. "
+                "Hapus koreksi terbaru terlebih dahulu agar urutan koordinat tetap benar."
+            )
+    return ""
+
+
+def _lkk_delete_supervisor_report(report, report_history):
+    if not st.session_state.get("admin_logged_in"):
+        raise PermissionError("Mode Admin diperlukan.")
+    report_history = _lkk_validation_request("lkk_coordinate_history", params={
+        "select": (
+            "id,lkk_id,report_id,old_latitude,old_longitude,"
+            "new_latitude,new_longitude,application_status,applied_at"
+        ),
+        "report_id": "eq." + str(report["id"]),
+        "order": "applied_at.desc",
+    })
+    blocker = _lkk_delete_report_blocker(report, report_history)
+    if blocker:
+        raise RuntimeError(blocker)
+
+    new_contents, original_contents = _lkk_delete_master_files_for_new_report(report)
+    if new_contents:
+        restore_files_with_rollback(new_contents)
+        st.cache_data.clear()
+
+    try:
+        result = _lkk_admin_delete_supervisor_action(report["id"])
+    except Exception as delete_error:
+        try:
+            remaining = _lkk_validation_request("lkk_validation_reports", params={
+                "select": "id",
+                "id": "eq." + str(report["id"]),
+            })
+        except Exception as verification_error:
+            raise RuntimeError(
+                "Status hapus belum dapat dipastikan. Perubahan master lokal sudah diterapkan; "
+                "jangan ulangi sebelum memeriksa apakah laporan masih ada."
+            ) from verification_error
+        if remaining:
+            if original_contents:
+                restore_files_with_rollback(original_contents)
+                st.cache_data.clear()
+            raise delete_error
+        result = {"deleted": True, "confirmed_after_retry": True}
+
+    if not result.get("deleted") and not result.get("already_deleted"):
+        if original_contents:
+            restore_files_with_rollback(original_contents)
+            st.cache_data.clear()
+        raise RuntimeError("Supabase tidak mengonfirmasi penghapusan laporan.")
+    if report.get("issue_type") == "NEW_LKK":
+        try:
+            result["deleted_local_locks"] = remove_locked_lkk_points_by_id(
+                report.get("lkk_id")
+            )
+        except Exception as exc:
+            result["lock_cleanup_error"] = str(exc)
+    st.cache_data.clear()
+    _lkk_fetch_corrections.clear()
+    return result
+
+
+def render_admin_supervisor_action_cleanup():
+    if not st.session_state.get("admin_logged_in"):
+        return
+
+    with st.expander("🧹 Undo / Hapus Tindakan Supervisi", expanded=False):
+        st.warning(
+            "Penghapusan bersifat permanen: laporan, review Admin, dan riwayat koordinat "
+            "terkait di Supabase akan dihapus. Untuk LKK baru yang sudah disetujui, "
+            "baris master, status kunjungan, dan lock terkait juga dihapus. "
+            "Data transaksi lama tidak ikut dihapus."
+        )
+        reports_load_failed = False
+        try:
+            reports = _lkk_validation_request("lkk_validation_reports", params={
+                "select": "*",
+                "order": "reported_at.desc",
+                "limit": "500",
+            })
+        except Exception as exc:
+            st.error(f"Daftar tindakan Supervisi tidak dapat dimuat: {exc}")
+            reports = []
+            reports_load_failed = True
+
+        if reports:
+            by_id = {str(report["id"]): report for report in reports}
+            report_id = st.selectbox(
+                "Pilih tindakan Supervisi",
+                list(by_id),
+                key="admin_lkk_delete_report",
+                format_func=lambda value: (
+                    f"{_lkk_wib(by_id[value].get('reported_at'))} · "
+                    f"{by_id[value].get('lkk_name', 'LKK')} · "
+                    f"{by_id[value].get('issue_type', 'Laporan')} · "
+                    f"{_LKK_REPORT_LABEL.get(by_id[value].get('status'), by_id[value].get('status'))} · "
+                    f"{by_id[value].get('supervisor_name', 'Supervisi')}"
+                ),
+            )
+            report = by_id[report_id]
+            st.write({
+                "Warkop/LKK": report.get("lkk_name"),
+                "Jenis": report.get("issue_type"),
+                "Status": report.get("status"),
+                "Supervisi": report.get("supervisor_name"),
+                "Catatan": report.get("supervisor_note"),
+            })
+            try:
+                report_history = _lkk_validation_request("lkk_coordinate_history", params={
+                    "select": (
+                        "id,lkk_id,report_id,old_latitude,old_longitude,"
+                        "new_latitude,new_longitude,application_status,applied_at"
+                    ),
+                    "report_id": "eq." + str(report_id),
+                    "order": "applied_at.desc,id.desc",
+                })
+                blocker = _lkk_delete_report_blocker(report, report_history)
+            except Exception as exc:
+                report_history = []
+                blocker = f"Riwayat koordinat tidak dapat diverifikasi; penghapusan diblokir: {exc}"
+            if report_history:
+                st.dataframe(pd.DataFrame([{
+                    "Status": row.get("application_status"),
+                    "Koordinat sebelum": (
+                        f"{row.get('old_latitude')}, {row.get('old_longitude')}"
+                    ),
+                    "Koordinat sesudah": (
+                        f"{row.get('new_latitude')}, {row.get('new_longitude')}"
+                    ),
+                    "Diterapkan": _lkk_wib(row.get("applied_at")),
+                } for row in report_history]), hide_index=True)
+            if blocker:
+                st.error(blocker)
+            confirmed = st.checkbox(
+                "Saya memahami bahwa tindakan dan seluruh riwayat terkait akan dihapus permanen.",
+                key=f"admin_lkk_delete_confirm_{report_id}",
+            )
+            if st.button(
+                "🗑️ Hapus tindakan Supervisi ini",
+                type="primary",
+                disabled=not confirmed or bool(blocker),
+                key=f"admin_lkk_delete_button_{report_id}",
+            ):
+                try:
+                    delete_result = _lkk_delete_supervisor_report(report, report_history)
+                except Exception as exc:
+                    st.error(f"Penghapusan gagal: {exc}")
+                else:
+                    backup_ok = trigger_auto_supabase_backup("Undo/Hapus tindakan Supervisi")
+                    if delete_result.get("lock_cleanup_error"):
+                        st.warning(
+                            "Laporan sudah dihapus, tetapi lock lokal terkait belum dapat "
+                            f"dibersihkan: {delete_result['lock_cleanup_error']}"
+                        )
+                    if not backup_ok:
+                        st.warning(
+                            "Tindakan sudah dihapus, tetapi snapshot backup Supabase belum "
+                            "berhasil diperbarui. Periksa koneksi lalu gunakan Backup ke Supabase."
+                        )
+                    if backup_ok and not delete_result.get("lock_cleanup_error"):
+                        st.success("Tindakan Supervisi dan riwayat terkait berhasil dihapus.")
+                    st.rerun()
+        elif not reports_load_failed:
+            st.info("Tidak ada laporan Supervisi yang dapat dihapus.")
+
+        st.markdown("#### Hapus titik yang di-lock Supervisi")
+        locked_data = load_locked_lkk_points()
+        lock_history = locked_data.get(LOCKED_LKK_HISTORY_KEY)
+        if not isinstance(lock_history, list) or not lock_history:
+            st.info("Tidak ada riwayat titik lock Supervisi.")
+            return
+        lock_indices = [
+            index for index, item in enumerate(lock_history)
+            if isinstance(item, dict)
+        ]
+        if not lock_indices:
+            st.warning("Riwayat lock tersedia tetapi formatnya tidak valid.")
+            return
+        lock_index = st.selectbox(
+            "Pilih titik lock",
+            lock_indices,
+            key="admin_lkk_delete_lock",
+            format_func=lambda index: (
+                f"{lock_history[index].get('tanggal', '-')} · "
+                f"{lock_history[index].get('team', '-')} · "
+                f"{lock_history[index].get('warkop', '-')} · "
+                f"{lock_history[index].get('kecamatan', '-')}"
+            ),
+        )
+        selected_lock = lock_history[lock_index]
+        lock_confirmed = st.checkbox(
+            "Saya memahami riwayat lock ini dan lock aktif yang sama akan dihapus.",
+            key=f"admin_lkk_delete_lock_confirm_{lock_index}",
+        )
+        if st.button(
+            "🗑️ Hapus titik lock ini",
+            disabled=not lock_confirmed,
+            key=f"admin_lkk_delete_lock_button_{lock_index}",
+        ):
+            try:
+                delete_locked_lkk_history_entry(lock_index, selected_lock)
+            except Exception as exc:
+                st.error(f"Gagal menghapus titik lock: {exc}")
+            else:
+                if trigger_auto_supabase_backup("Hapus lock titik Supervisi"):
+                    st.success("Riwayat lock dan lock aktif yang sama berhasil dihapus.")
+                else:
+                    st.warning(
+                        "Lock berhasil dihapus, tetapi snapshot backup Supabase belum "
+                        "berhasil diperbarui."
+                    )
+                st.rerun()
+
+
 ADMIN_PAGES = {
     "Master_Akses": lambda: render_admin_access(),
     "Log_Perubahan_Jadwal": lambda: render_schedule_audit(),

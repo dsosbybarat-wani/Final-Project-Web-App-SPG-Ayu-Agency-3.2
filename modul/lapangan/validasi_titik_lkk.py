@@ -21,6 +21,37 @@ def _lkk_validation_request(table, method="GET", payload=None, params=None):
         raise RuntimeError("Permintaan validasi LKK ke Supabase gagal. Periksa log server dan konfigurasi akses.") from None
 
 
+def _lkk_admin_delete_supervisor_action(report_id):
+    if not st.session_state.get("admin_logged_in"):
+        raise PermissionError("Mode Admin diperlukan untuk menghapus tindakan Supervisi.")
+    supabase_url, service_key = get_supabase_config()
+    try:
+        response = requests.post(
+            f"{supabase_url}/rest/v1/rpc/lkk_admin_delete_supervisor_action_atomic",
+            headers={
+                "apikey": service_key,
+                "Authorization": f"Bearer {service_key}",
+                "Content-Type": "application/json",
+            },
+            json={"p_report_id": str(report_id)},
+            timeout=30,
+        )
+        response.raise_for_status()
+    except requests.RequestException as exc:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        raise RuntimeError(
+            "Supabase gagal menghapus tindakan Supervisi secara atomik"
+            + (f" (HTTP {status})." if status else ".")
+        ) from exc
+    try:
+        result = response.json()
+    except ValueError as exc:
+        raise RuntimeError("Respons penghapusan Supabase bukan JSON yang valid.") from exc
+    if not isinstance(result, dict):
+        raise RuntimeError("Format respons penghapusan Supabase tidak valid.")
+    return result
+
+
 def _lkk_supervisor_authorized():
     return bool(st.session_state.get("logged_in") and
                 st.session_state.get("login_mode") == "Supervisi" and

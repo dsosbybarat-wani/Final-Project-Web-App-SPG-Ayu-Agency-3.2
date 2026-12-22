@@ -16,9 +16,18 @@ def _valid_lkk_coordinates(latitude, longitude):
         return False
 
 
-def _locked_lkk_file_guard():
+def _locked_lkk_file_guard(path=None):
     # Reuse the cross-process file guard introduced in phase 2.
-    return _supabase_queue_guard(LOCKED_LKK_POINT_FILE)
+    return _supabase_queue_guard(path or LOCKED_LKK_POINT_FILE)
+
+
+def _locked_lkk_entry_signature(entry):
+    if not isinstance(entry, dict):
+        return None
+    return tuple(
+        str(entry.get(key, "") or "").strip().casefold()
+        for key in ("team", "tanggal", "locked_at", "kota", "kecamatan", "warkop", "lkk_id")
+    )
 
 
 def save_locked_lkk_point(team_name: str, point_info: dict) -> bool:
@@ -69,6 +78,60 @@ def clear_locked_lkk_point(team_name: str) -> bool:
     except Exception as exc:
         st.error(f"Gagal membuka kunci titik LKK: {exc}")
         return False
+
+
+def delete_locked_lkk_history_entry(history_index, expected_entry) -> dict:
+    """Delete one supervisor lock history row and its matching active lock."""
+    with _locked_lkk_file_guard():
+        all_locked = load_locked_lkk_points()
+        history = all_locked.get(LOCKED_LKK_HISTORY_KEY)
+        if not isinstance(history, list):
+            raise RuntimeError("Riwayat lock titik LKK sudah berubah; muat ulang halaman.")
+        if not isinstance(expected_entry, dict):
+            raise RuntimeError("Data riwayat lock tidak valid.")
+        if not isinstance(history_index, int) or not 0 <= history_index < len(history):
+            raise RuntimeError("Riwayat lock titik LKK sudah berubah; muat ulang halaman.")
+        selected = history[history_index]
+        if not isinstance(selected, dict):
+            raise RuntimeError("Data riwayat lock tidak valid.")
+        if _locked_lkk_entry_signature(selected) != _locked_lkk_entry_signature(expected_entry):
+            raise RuntimeError("Riwayat lock titik LKK berubah; muat ulang sebelum menghapus.")
+
+        removed = history.pop(history_index)
+        team_key = str(removed.get("team") or "").strip().casefold()
+        active = all_locked.get(team_key)
+        if _locked_lkk_entry_signature(active) == _locked_lkk_entry_signature(removed):
+            all_locked.pop(team_key, None)
+        all_locked[LOCKED_LKK_HISTORY_KEY] = history
+        write_json_atomic(LOCKED_LKK_POINT_FILE, all_locked)
+        return removed
+
+
+def remove_locked_lkk_points_by_id(lkk_id: str) -> int:
+    point_id = str(lkk_id or "").strip()
+    if not point_id:
+        return 0
+    with _locked_lkk_file_guard():
+        all_locked = load_locked_lkk_points()
+        history = all_locked.get(LOCKED_LKK_HISTORY_KEY)
+        removed = 0
+        if isinstance(history, list):
+            filtered = [
+                item for item in history
+                if not isinstance(item, dict) or str(item.get("lkk_id") or "") != point_id
+            ]
+            removed += len(history) - len(filtered)
+            if removed:
+                all_locked[LOCKED_LKK_HISTORY_KEY] = filtered
+        for key, value in list(all_locked.items()):
+            if key == LOCKED_LKK_HISTORY_KEY:
+                continue
+            if isinstance(value, dict) and str(value.get("lkk_id") or "") == point_id:
+                all_locked.pop(key)
+                removed += 1
+        if removed:
+            write_json_atomic(LOCKED_LKK_POINT_FILE, all_locked)
+        return removed
 
 
 def get_active_locked_lkk_point_today(team_name: str, fallback_kota: str = "") -> dict | None:

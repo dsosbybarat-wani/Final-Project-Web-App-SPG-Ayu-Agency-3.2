@@ -67,7 +67,7 @@ def _lkk_overlay_corrections(df, name_col="Nama Warkop / LKK"):
         return df
 
 
-def load_master_lokasi_excel():
+def load_master_lokasi_excel(apply_corrections: bool = True):
     path = MASTER_LOKASI_FILE
     if os.path.exists(path):
         try:
@@ -91,7 +91,8 @@ def load_master_lokasi_excel():
         )
         df = df[valid_name & valid_district].copy()
 
-        return _lkk_overlay_corrections(df.reset_index(drop=True))
+        df = df.reset_index(drop=True)
+        return _lkk_overlay_corrections(df) if apply_corrections else df
 
     st.error(f"File {path} tidak ditemukan di root project.")
     return pd.DataFrame(columns=["Kota", "Kecamatan", "Nama Warkop / LKK", "Alamat Warkop / LKK"])
