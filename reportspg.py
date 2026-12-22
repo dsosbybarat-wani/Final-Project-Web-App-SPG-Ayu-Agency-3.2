@@ -6205,6 +6205,38 @@ def render_admin_map():
         "berdasarkan filter Team SPG, Nama SPG, dan Tanggal."
     )
 
+    with st.expander("Titik operasional sementara (Supabase)", expanded=False):
+        try:
+            temporary = _lkk_validation_request("lkk_operational_points", params={
+                "select":"lkk_name,kecamatan,kota,latitude,longitude,validation_status,captured_at",
+                "order":"captured_at.desc", "limit":"1000"})
+            if temporary:
+                st.dataframe(pd.DataFrame(temporary), hide_index=True, width="stretch")
+                st.map(pd.DataFrame(temporary).rename(columns={"latitude":"lat","longitude":"lon"})[["lat","lon"]])
+                master_lkk = load_master_lokasi_excel()
+                anomalies = []
+                if master_lkk is not None and not master_lkk.empty:
+                    norm = lambda v: " ".join(str(v or "").strip().casefold().split())
+                    for pt in temporary:
+                        rows = master_lkk.loc[(master_lkk["Nama Warkop / LKK"].map(norm)==norm(pt["lkk_name"])) &
+                            (master_lkk["Kecamatan"].map(norm)==norm(pt["kecamatan"]))]
+                        if len(rows)==1:
+                            m = rows.iloc[0]
+                            try:
+                                dist = _lkk_distance_m(float(pt["latitude"]),float(pt["longitude"]),float(m["Latitude"]),float(m["Longitude"]))
+                                anomalies.append({"LKK":pt["lkk_name"],"Kecamatan":pt["kecamatan"],
+                                    "Jarak_Master_m":round(dist,1),"Anomali_100m":dist>100,
+                                    "Status":pt["validation_status"]})
+                            except (ValueError,TypeError):
+                                continue
+                if anomalies:
+                    st.markdown("**Selisih titik operasional terhadap master (lebih dari 100 m = anomali)**")
+                    st.dataframe(pd.DataFrame(anomalies), hide_index=True, width="stretch")
+            else:
+                st.info("Belum ada titik sementara")
+        except Exception as exc:
+            st.warning("Titik sementara belum dapat ditampilkan: " + str(exc))
+
     df_peta_all = load_admin_dashboard_sales()
     df_warkop_supervisi_lookup = _load_warkop_titik_cached(
         WARKOP_GEOJSON_FILE,
@@ -8071,6 +8103,10 @@ def _compute_spg_date_range_leaderboard(
             if all(k):
                 master_lookup.setdefault(k, set()).add((lat_m, lon_m))
 
+    try:
+        pending_lkk = _lkk_pending_lookup()
+    except Exception:
+        pending_lkk = {}  # no unverified override when Supabase unavailable
     quality_values = []
     for _, tx in period_sales.iterrows():
         age = tx.get("Range_Umur", tx.get("Usia"))
@@ -8087,6 +8123,11 @@ def _compute_spg_date_range_leaderboard(
             distance = _haversine_m(tx_lat, tx_lon, lat_m, lon_m)
             # <=100m penuh; 100-200m turun linear; >200m nol.
             gps_score = 10.0 if distance <= 100 else max(0.0, 10.0 * (200.0 - distance) / 100.0)
+        if k in pending_lkk and tx_lat is not None and tx_lon is not None:
+            # GPS pending: compare with captured operational point, not possibly incorrect master.
+            pending = pending_lkk[k]
+            d_pending = _haversine_m(tx_lat, tx_lon, float(pending["latitude"]), float(pending["longitude"]))
+            gps_score = 10.0 if d_pending <= 100 else max(0.0, 10.0 * (200.0-d_pending)/100.0)
         quality_values.append(required_score + gps_score)
     quality = pd.Series(quality_values, index=period_sales.index, dtype=float)
     quality_spg = pd.DataFrame({"SPG_Key": period_sales["SPG_Key"], "quality": quality}).groupby("SPG_Key")["quality"].mean()
@@ -13035,27 +13076,23 @@ def _run_app_body():
                             "Pilih titik LKK lain atau tunggu minggu berikutnya."
                         )
                     else:
+                        # LKK manual tidak boleh langsung mengubah master Excel.
+                        # Integrasi Supabase PENDING wajib selesai sebelum alur ini diaktifkan.
                         if is_manual_lkk:
-                            appended = append_new_lkk_to_master(
-                                kota=st.session_state["kota_kab"],
-                                kecamatan=str(kecamatan_pilihan).strip(),
-                                nama_warkop=manual_lkk_nama,
-                                alamat=manual_lkk_alamat,
-                                latitude=user_lat,
-                                longitude=user_lon,
-                                allow_duplicate=confirmation_pending,
-                            )
-                            if not appended:
-                                st.error(
-                                    f"❌ Gagal menambahkan LKK baru. Kemungkinan nama "
-                                    f"**{manual_lkk_nama}**, GPS tidak valid, atau file "
-                                    "master tidak dapat disimpan."
-                                )
+                            try:
+                                _lkk_pending_id = _lkk_save_pending(
+                                    st.session_state["kota_kab"], kecamatan_pilihan,
+                                    manual_lkk_nama, st.session_state["user_spg"],
+                                    st.session_state.get("nama_supervisi_aktif", ""),
+                                    user_lat, user_lon, akurasi_meter)
+                            except Exception as _lkk_exc:
+                                st.error(str(_lkk_exc))
                                 st.stop()
                         saved_lock = save_locked_lkk_point(
                             team_name=st.session_state["user_spg"],
                             point_info={
                                 "kota": st.session_state["kota_kab"],
+                                "lkk_id": _lkk_pending_id if is_manual_lkk else None,
                                 "kecamatan": str(kecamatan_pilihan).strip(),
                                 "warkop": str(nama_warkop_efektif).strip(),
                                 "alamat": alamat_warkop_terpilih,
@@ -13099,7 +13136,7 @@ def _run_app_body():
                             if is_manual_lkk:
                                 st.success(
                                     f"✅ LKK baru **{manual_lkk_nama}** ({kecamatan_pilihan}) "
-                                    f"berhasil ditambahkan ke Master Warkop & di-lock untuk SPG!"
+                                    f"berhasil disimpan sementara (PENDING) & di-lock untuk SPG. Master tidak berubah."
                                 )
                             else:
                                 st.success(
@@ -14744,12 +14781,239 @@ def _render_admin_budget_evaluation():
             )
 
 
+
+# --- Validasi koordinat LKK: requires lkk_review_atomic and history migration SQL ---
+def _lkk_validation_request(table, method="GET", payload=None, params=None):
+    if table not in {"lkk_operational_points", "lkk_validation_reports", "lkk_validation_reviews", "lkk_coordinate_history"}:
+        raise ValueError("Tabel validasi tidak diizinkan")
+    url = _get_streamlit_secret("SUPABASE_URL") or os.environ.get("SUPABASE_URL")
+    key = _get_streamlit_secret("SUPABASE_VALIDATION_KEY") or os.environ.get("SUPABASE_VALIDATION_KEY")
+    if not url or not key:
+        raise RuntimeError("SUPABASE_VALIDATION_KEY belum tersedia di server")
+    # Jangan pernah tampilkan secret pada error, log, atau antarmuka.
+    headers = {"apikey": key, "Authorization": "Bearer " + key,
+               "Content-Type": "application/json", "Prefer": "return=representation"}
+    try:
+        r = requests.request(method, url.rstrip("/") + "/rest/v1/" + table,
+                             headers=headers, json=payload, params=params, timeout=20)
+        r.raise_for_status()
+        return r.json() if r.content else []
+    except requests.RequestException:
+        raise RuntimeError("Permintaan validasi LKK ke Supabase gagal. Periksa log server dan konfigurasi akses.") from None
+
+
+def _lkk_supervisor_authorized():
+    return bool(st.session_state.get("logged_in") and
+                st.session_state.get("login_mode") == "Supervisi" and
+                st.session_state.get("nama_supervisi_aktif") and
+                st.session_state.get("user_spg"))
+
+
+def _lkk_save_pending(kota, kecamatan, nama, team, supervisor, latitude, longitude, accuracy):
+    if not _lkk_supervisor_authorized():
+        raise PermissionError("Sesi Supervisi tidak valid")
+    import uuid
+    lat, lon = float(latitude), float(longitude)
+    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+        raise ValueError("Koordinat tidak valid")
+    lkk_id = str(uuid.uuid4())  # identitas permanen untuk LKK baru
+    row = {"lkk_id": lkk_id, "lkk_name": str(nama), "kecamatan": str(kecamatan),
+           "kota": str(kota), "team_name": str(team), "supervisor_name": str(supervisor),
+           "latitude": lat, "longitude": lon,
+           "gps_accuracy_m": float(accuracy) if accuracy is not None else None,
+           "validation_status": "PENDING"}
+    inserted = _lkk_validation_request("lkk_operational_points", "POST", row)
+    if not inserted or not inserted[0].get("id"):
+        raise RuntimeError("Titik sementara tidak memperoleh ID Supabase")
+    report = {"operational_point_id": inserted[0]["id"], "lkk_id": lkk_id,
+              "lkk_name": str(nama), "kecamatan": str(kecamatan), "kota": str(kota),
+              "team_name": str(team), "supervisor_name": str(supervisor),
+              "gps_latitude": lat, "gps_longitude": lon,
+              "gps_accuracy_m": row["gps_accuracy_m"],
+              "issue_type": "NEW_LKK", "status": "PENDING"}
+    try:
+        _lkk_validation_request("lkk_validation_reports", "POST", report)
+    except Exception:
+        # Catatan operasional tetap ada, tetapi jangan membuka lock sebelum laporan tercatat.
+        raise RuntimeError("Titik tersimpan, tetapi laporan validasi gagal. Hubungi Admin; jangan simpan ulang.") from None
+    return lkk_id
+
+
+def _lkk_distance_m(lat1, lon1, lat2, lon2):
+    from math import radians, sin, cos, asin, sqrt
+    a1, a2 = radians(float(lat1)), radians(float(lat2))
+    dlat = a2-a1
+    dlon = radians(float(lon2)-float(lon1))
+    h = sin(dlat/2)**2 + cos(a1)*cos(a2)*sin(dlon/2)**2
+    return 6371000.0*2*asin(min(1.0,sqrt(max(0.0,h))))
+
+
+def _lkk_review_rpc(report, decision, admin, note):
+    if not st.session_state.get("admin_logged_in"):
+        raise PermissionError("Admin login diperlukan")
+    url = _get_streamlit_secret("SUPABASE_URL") or os.environ.get("SUPABASE_URL")
+    key = _get_streamlit_secret("SUPABASE_VALIDATION_KEY") or os.environ.get("SUPABASE_VALIDATION_KEY")
+    if not url or not key:
+        raise RuntimeError("Konfigurasi validasi tidak tersedia")
+    body = {"p_report_id": report["id"], "p_expected_status": report["status"],
+            "p_decision": decision, "p_admin_id": admin, "p_admin_name": admin, "p_note": note}
+    try:
+        response = requests.post(url.rstrip("/") + "/rest/v1/rpc/lkk_review_atomic",
+            headers={"apikey": key, "Authorization": "Bearer " + key,
+                     "Content-Type": "application/json"}, json=body, timeout=20)
+        response.raise_for_status()
+        return response.json()
+    except requests.RequestException:
+        raise RuntimeError("Keputusan belum dapat dikonfirmasi. Periksa status laporan sebelum mengulang.") from None
+
+
+def _lkk_pending_lookup():
+    """Only unambiguous pending locations; duplicate names are excluded."""
+    points = _lkk_validation_request("lkk_operational_points", params={
+        "select":"lkk_id,lkk_name,kecamatan,kota,latitude,longitude,validation_status,captured_at",
+        "validation_status":"eq.PENDING", "limit":"1000", "order":"captured_at.desc"})
+    norm = lambda v: " ".join(str(v or "").strip().casefold().split())
+    grouped = {}
+    for p in points:
+        key = (norm(p["lkk_name"]), norm(p["kecamatan"]))
+        grouped.setdefault(key, []).append(p)
+    return {k: items[0] for k, items in grouped.items() if len(items)==1}
+
+
+def _lkk_apply_approved_master(report, admin):
+    """Apply approved coordinates with a persistent history state and retry safety."""
+    if not st.session_state.get("admin_logged_in") or report.get("status") != "APPROVED":
+        raise PermissionError("Laporan harus APPROVED dan sesi Admin valid")
+    import math
+    from datetime import datetime, timezone
+    name, kec, kota = (str(report[x]).strip() for x in ("lkk_name", "kecamatan", "kota"))
+    lat, lon = float(report["gps_latitude"]), float(report["gps_longitude"])
+    if not math.isfinite(lat) or not math.isfinite(lon) or not (-90 <= lat <= 90 and -180 <= lon <= 180):
+        raise ValueError("Koordinat tidak valid")
+    if is_point_within_kecamatan(kec, lat, lon) is not True:
+        raise RuntimeError("Koordinat belum terverifikasi di dalam poligon kecamatan")
+    norm = lambda v: " ".join(str(v or "").strip().casefold().split())
+    master = load_master_lokasi_excel()
+    required = ["Nama Warkop / LKK", "Kecamatan", "Kota", "Latitude", "Longitude"]
+    if master is None or not set(required).issubset(master.columns):
+        raise RuntimeError("Struktur master Excel tidak sesuai")
+    matching = master.loc[(master[required[0]].map(norm) == norm(name)) &
+                          (master[required[1]].map(norm) == norm(kec)) &
+                          (master[required[2]].map(norm) == norm(kota))]
+    if len(matching) > 1:
+        raise RuntimeError("Duplikat master: perubahan dibatalkan")
+    existing = _lkk_validation_request("lkk_coordinate_history", params={
+        "select":"id,application_status,old_latitude,old_longitude,new_latitude,new_longitude",
+        "report_id":"eq." + report["id"], "limit":"2"})
+    if len(existing) > 1:
+        raise RuntimeError("Riwayat ganda; butuh rekonsiliasi")
+    old_lat = old_lon = None
+    if len(matching) == 1:
+        old_lat = float(matching.iloc[0]["Latitude"])
+        old_lon = float(matching.iloc[0]["Longitude"])
+    if existing:
+        h = existing[0]
+        if abs(float(h["new_latitude"])-lat)>1e-8 or abs(float(h["new_longitude"])-lon)>1e-8:
+            raise RuntimeError("Riwayat koordinat bertentangan")
+        if h["application_status"] == "APPLIED":
+            if old_lat is not None and abs(old_lat-lat)<1e-8 and abs(old_lon-lon)<1e-8:
+                return "Sudah diterapkan, tidak ada perubahan ulang"
+            raise RuntimeError("Riwayat APPLIED tetapi master berbeda; periksa manual")
+        if h["old_latitude"] is not None:
+            if old_lat is None or abs(float(h["old_latitude"])-old_lat)>1e-8 or abs(float(h["old_longitude"])-old_lon)>1e-8:
+                if not (old_lat is not None and abs(old_lat-lat)<1e-8 and abs(old_lon-lon)<1e-8):
+                    raise RuntimeError("Master berubah sejak pengajuan; periksa manual")
+    else:
+        created = _lkk_validation_request("lkk_coordinate_history", "POST", {
+            "lkk_id":report["lkk_id"], "report_id":report["id"],
+            "old_latitude":old_lat,"old_longitude":old_lon,
+            "new_latitude":lat,"new_longitude":lon,"changed_by":admin,
+            "change_reason":"APPROVED by Admin; awaiting Excel write",
+            "application_status":"PENDING_APPLY"})
+        if not created:
+            raise RuntimeError("Riwayat gagal dibuat; master tidak diubah")
+        h = created[0]
+    if old_lat is not None and abs(old_lat-lat)<1e-8 and abs(old_lon-lon)<1e-8:
+        ok = True
+    elif old_lat is None:
+        ok = append_new_lkk_to_master(kota, kec, name, "-", lat, lon)
+    else:
+        idx = matching.index[0]
+        master.loc[idx,"Latitude"] = lat
+        master.loc[idx,"Longitude"] = lon
+        ok = bool(save_master_lokasi_excel(master))
+    if not ok:
+        raise RuntimeError("Gagal menyimpan Excel. Riwayat tetap PENDING_APPLY; boleh dicoba ulang")
+    # Read-back verifies durable application before marking APPLIED.
+    check = load_master_lokasi_excel()
+    found = check.loc[(check[required[0]].map(norm)==norm(name)) &
+                      (check[required[1]].map(norm)==norm(kec)) &
+                      (check[required[2]].map(norm)==norm(kota))]
+    if len(found)!=1 or abs(float(found.iloc[0]["Latitude"])-lat)>1e-8 or abs(float(found.iloc[0]["Longitude"])-lon)>1e-8:
+        raise RuntimeError("Verifikasi baca ulang Excel gagal; jangan ulangi sebelum diperiksa")
+    _lkk_validation_request("lkk_coordinate_history", "PATCH", {
+        "application_status":"APPLIED", "applied_at":datetime.now(timezone.utc).isoformat(),
+        "change_reason":"APPROVED and verified in master Excel"}, {"id":"eq."+h["id"]})
+    return "Koordinat master berhasil diterapkan dan diverifikasi"
+
+
+def render_admin_lkk_validation():
+    if not st.session_state.get("admin_logged_in"):
+        st.error("Hanya Admin yang boleh memeriksa validasi LKK")
+        return
+    st.markdown("### Validasi Titik Warkop/LKK")
+    try:
+        reports = _lkk_validation_request("lkk_validation_reports", params={
+            "select": "id,lkk_id,lkk_name,kota,kecamatan,team_name,supervisor_name,gps_latitude,gps_longitude,status,reported_at,operational_point_id",
+            "status": "in.(PENDING,IN_REVIEW,NEED_EVIDENCE)", "order": "reported_at.desc", "limit": "200"})
+    except Exception as exc:
+        st.error(str(exc))
+        return
+    if not reports:
+        st.info("Tidak ada laporan validasi terbuka")
+        return
+    options = {f"{r['lkk_name']} | {r['kecamatan']} | {r['reported_at']} | {r['id'][:8]}": r for r in reports}
+    selected = options[st.selectbox("Pilih laporan", list(options))]
+    st.write({k: selected.get(k) for k in ("lkk_name", "kota", "kecamatan", "team_name", "supervisor_name", "gps_latitude", "gps_longitude", "status")})
+    st.caption("Persetujuan dicatat di Supabase. Perubahan master Excel memerlukan prosedur terpisah agar riwayat tidak hilang.")
+    decision = st.radio("Keputusan", ["IN_REVIEW", "NEED_EVIDENCE", "APPROVED", "REJECTED"], horizontal=True)
+    note = st.text_area("Alasan keputusan (wajib)")
+    if st.button("Simpan keputusan Admin", type="primary"):
+        if not note.strip():
+            st.error("Alasan wajib diisi")
+            return
+        if not st.session_state.get("admin_logged_in"):
+            st.error("Sesi Admin berakhir")
+            return
+        admin = str(st.session_state.get("admin_name") or st.session_state.get("username") or "Admin")
+        try:
+            _lkk_review_rpc(selected, decision, admin, note.strip())
+            st.success("Keputusan dan status titik tersimpan secara atomik di Supabase.")
+            st.rerun()
+        except Exception as exc:
+            st.error(str(exc))
+
+    st.divider()
+    st.caption("Penerapan ke master dilakukan terpisah setelah APPROVED agar kegagalan Excel dapat dipulihkan.")
+    try:
+        approved = _lkk_validation_request("lkk_validation_reports", params={
+            "select":"id,lkk_id,lkk_name,kecamatan,kota,gps_latitude,gps_longitude,status",
+            "status":"eq.APPROVED", "limit":"200", "order":"reported_at.desc"})
+        if approved:
+            choices = {r["lkk_name"] + " | " + r["id"][:8]: r for r in approved}
+            approved_report = choices[st.selectbox("LKK disetujui untuk diterapkan ke master", list(choices))]
+            if st.button("Terapkan LKK disetujui ke master Excel"):
+                admin = str(st.session_state.get("admin_name") or "Admin")
+                st.success(_lkk_apply_approved_master(approved_report, admin))
+    except Exception as exc:
+        st.warning(str(exc))
+
 ADMIN_PAGES = {
     "Master_Akses": lambda: render_admin_access(),
     "Log_Perubahan_Jadwal": lambda: render_schedule_audit(),
     "Hari_Ini": lambda: render_admin_today_schedule(),
     "Leaderboard_SPG": lambda: render_admin_spg_leaderboard(),
-    "Pengaturan_Geotag": lambda: render_admin_geotag(),
+    "Pengaturan_Geotag": lambda: (render_admin_geotag(), render_admin_lkk_validation()),
     "Master_Nama_Team": lambda: render_admin_team_names(),
     "Master_Plat": lambda: render_admin_vehicles(),
     "Master_Team": lambda: render_admin_team_brands(),
