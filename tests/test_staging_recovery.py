@@ -1,7 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
-from integrity import TransactionJournal
+from ayu_transaction_integrity import TransactionJournal
 
 class StagingRecovery(unittest.TestCase):
     def test_restart_and_retry(self):

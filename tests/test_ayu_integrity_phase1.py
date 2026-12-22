@@ -1,7 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
-from integrity import DurableOutbox, PairedScheduleStore
+from ayu_integrity_phase1 import DurableOutbox, PairedScheduleStore
 
 
 class IntegrityTests(unittest.TestCase):

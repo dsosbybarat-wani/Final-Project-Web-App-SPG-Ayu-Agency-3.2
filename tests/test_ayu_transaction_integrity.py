@@ -1,7 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
-from integrity import TransactionJournal
+from ayu_transaction_integrity import TransactionJournal
 
 class TransactionJournalTests(unittest.TestCase):
     def test_stage_and_recover_pending(self):

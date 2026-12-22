@@ -1,14 +1,2 @@
 supabase_entry_sync_queue.json
 pengaturan_geotag.json
-
-# File sementara
-*.lock
-__pycache__/
-*.pyc
-.DS_Store
-.supabase_boot_restored.flag
-restore_transaction_journal.json
-.supabase_restore_safety/
-
-# Rahasia
-secrets.toml

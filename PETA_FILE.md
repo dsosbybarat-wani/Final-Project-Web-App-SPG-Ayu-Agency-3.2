@@ -1,0 +1,53 @@
+# Peta file
+
+Setelah mengubah file di modul/, hentikan lalu jalankan ulang aplikasi.
+
+- `modul/data_lanjutan/backup_unduh.py`: render_google_sheet_backup_controls, render_admin_data_backup
+- `modul/data_lanjutan/jalankan_sql.py`: get_supabase_database_url, split_sql_statements, execute_supabase_sql
+- `modul/data_lanjutan/sql_editor.py`: render_admin_sql_editor
+- `modul/evaluasi/budget.py`: build_monthly_budget_report, build_spg_cost_ratio_report, filter_budget_report, build_team_cost_ratio_report
+- `modul/evaluasi/leaderboard_spg.py`: render_admin_spg_sales_schedule_crosscheck, get_spg_of_the_month_winner, render_spg_of_the_month_banner, render_admin_spg_leaderboard
+- `modul/inti/akses_pin.py`: load_warkop_titik, load_master_akses, save_master_akses, verify_user_pin, verify_admin_password, reset_session_on_user_change
+- `modul/inti/backup.py`: get_google_sheet_backup_token, validate_supabase_snapshot, load_supabase_backup_data, df_to_sheet_rows, google_json_default, sheet_rows_to_df, post_google_sheet, validate_google_sheet_backup_response, validate_google_sheet_load_response, get_supabase_config, get_latest_supabase_backup, post_supabase_backup, trigger_auto_supabase_backup, backup_if_files_changed, validate_restore_csv_rows, restore_local_csv_backup_checked, restore_files_with_rollback, repair_swapped_schedule_dates, restore_supabase_backup, restore_newer_event_backup, list_supabase_backups, get_supabase_backup_by_id, auto_restore_from_supabase_on_startup
+- `modul/inti/data_admin.py`: get_custom_week_info, add_custom_week_columns, load_admin_dashboard_sales, get_latest_supervisi_point_today, get_supervisi_points_today
+- `modul/inti/data_dasar.py`: clear_supabase_entry_queue, load_geo_tag_mode, render_toggleable_dataframe, paginate_dataframe, save_geo_tag_mode, can_submit_spg_sale, load_database, save_database, find_consecutive_consumer_duplicate
+- `modul/inti/format_waktu.py`
+- `modul/inti/geo.py`: load_geojson_index, load_kecamatan_geojson, load_kecamatan_gdf, build_polygon_features, load_master_wilayah, is_point_within_city, is_point_within_kecamatan, build_warkop_polygon_audit_dataframe, get_geo_districts
+- `modul/inti/jadwal_dasar.py`: load_jadwal_spg, save_jadwal_spg, get_schedule_info_for_team, get_schedule_team_names, get_scheduled_slots_for_date
+- `modul/inti/konfigurasi.py`
+- `modul/inti/login_admin.py`: render_admin_login
+- `modul/inti/master_lokasi.py`: load_supervisi_database, save_supervisi_database, load_master_lokasi_excel, save_master_lokasi_excel, append_new_lkk_to_master, find_similar_lkk_master_names, find_exact_lkk_master_duplicate, find_nearby_lkk_master_points
+- `modul/inti/master_team_spg.py`: load_master_team_names, save_master_team_names, load_master_brands, save_master_brands, load_master_team_brands, save_master_team_brands, load_master_plat_kendaraan, save_master_plat_kendaraan, load_master_spgs, save_master_spgs, load_spg_photos, get_spg_photo_bytes, prepare_spg_photo, save_spg_photo, delete_spg_photo, persist_master_spg_names, load_master_supervisors, save_master_supervisors, load_master_bumo
+- `modul/inti/menu_admin.py`: render_admin_sidebar
+- `modul/inti/routing_admin.py`: render_admin_page
+- `modul/inti/sinkron_supabase.py`: enqueue_supabase_entry, flush_supabase_entry_queue, pending_supabase_entry_count, replay_supabase_entries_into_local
+- `modul/inti/status_warkop.py`: load_warkop_visit_status_map, save_warkop_visit_status_map, get_warkop_visit_status, build_warkop_status_dataframe
+- `modul/inti/stok_harga_fee.py`: load_stok_supervisi, save_stok_supervisi, get_stok_awal_supervisi, load_harga_konsumen, load_fee_master, load_fee_master_config, save_fee_master, load_management_fee_master, save_management_fee_master, save_harga_konsumen, get_harga_konsumen_brand
+- `modul/inti/tampilan.py`: format_indonesian_number, format_sales_table, render_dashboard_card, render_address_box, get_team_theme, apply_team_theme_css, render_global_styles
+- `modul/inti/target.py`: load_target_rules, refresh_target_rules, save_target_rules, normalize_brand_key, get_brand_target_rule, clean_brand_target_name, get_group_target, get_target_for_brand, style_status_target
+- `modul/inti/titik_terkunci.py`: load_locked_lkk_points, save_locked_lkk_point, clear_locked_lkk_point, get_active_locked_lkk_point_today, get_saved_contact_warkops_on_date, get_visit_count_warkop_in_week
+- `modul/inti/transaksi.py`: recover_transaction_journal, flush_transaction_journal, append_spg_transaction_atomic, import_transactions_atomic, replace_transactions_atomic, append_supervisi_transaction_atomic
+- `modul/lapangan/halaman_spg_supervisi.py`: run_app
+- `modul/lapangan/peta_titik.py`: render_lkk_scheduled_map
+- `modul/lapangan/rekap_penjualan.py`: render_rekapitulasi_penjualan_report
+- `modul/lapangan/validasi_titik_lkk.py`: render_lkk_mismatch_report
+- `modul/master_data/brand_target.py`: render_admin_brands_targets
+- `modul/master_data/fee.py`: render_admin_fee_master, render_admin_management_fee_master
+- `modul/master_data/geotag.py`: render_admin_geotag
+- `modul/master_data/hak_akses.py`: render_admin_access
+- `modul/master_data/harga_rokok.py`: render_admin_prices
+- `modul/master_data/kendaraan.py`: render_admin_vehicles
+- `modul/master_data/lokasi_warkop.py`: render_admin_lkk_followup, render_admin_locations
+- `modul/master_data/nama_team.py`: render_admin_team_names
+- `modul/master_data/spg_supervisi.py`: render_admin_spgs
+- `modul/master_data/team_brand.py`: render_admin_team_brands
+- `modul/master_data/validasi_lkk.py`: render_admin_lkk_mismatch, render_admin_lkk_validation
+- `modul/monitoring/analitik.py`: render_admin_analytics
+- `modul/monitoring/dashboard.py`: render_admin_dashboard
+- `modul/monitoring/laporan_masuk.py`: render_admin_records
+- `modul/monitoring/peta_rute.py`: render_admin_map
+- `modul/operasional/baca_file_penjualan.py`: parse_uploaded_sales_file
+- `modul/operasional/hari_ini.py`: watch_schedule_files_for_auto_backup, render_admin_today_schedule
+- `modul/operasional/jadwal.py`: render_admin_schedule
+- `modul/operasional/unggah_data.py`: render_admin_upload_data
+- `modul/operasional/unggah_laporan.py`: render_admin_upload_sales, parse_uploaded_supervisi_file, render_admin_upload_supervisi
