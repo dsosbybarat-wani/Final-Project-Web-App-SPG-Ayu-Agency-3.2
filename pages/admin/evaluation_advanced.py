@@ -888,20 +888,46 @@ def _resolve_targets_for_team(
 # ---------------------------------------------------------------------------
 # POIN 3 — PRODUCTIVITY / EFFICIENCY REPORT
 # ---------------------------------------------------------------------------
-def build_productivity_report(df_sales: pd.DataFrame) -> pd.DataFrame:
-    """Rata-rata bungkus per kunjungan, per konsumen, conversion rate per SPG."""
+_EMPTY_NAME_TOKENS = {"", "-", "nan", "none", "<na>", "null"}
+
+
+def build_productivity_report(df_sales: pd.DataFrame, by_team: bool = True) -> pd.DataFrame:
+    """Produktivitas per SPG.
+
+    by_team=True  : satu baris per kombinasi Team + SPG (perilaku lama, dipakai
+                    sheet Excel & tabel detail).
+    by_team=False : satu baris per ORANG (nama dinormalisasi), semua team
+                    digabung. Dipakai untuk metrik, Top 5 dan Bottom 5 agar SPG
+                    yang rotasi antar team tidak terhitung berkali-kali.
+
+    Baris tanpa nama SPG (kosong, "-", "nan") dikeluarkan dari laporan ini.
+    """
     if df_sales is None or df_sales.empty:
         return pd.DataFrame()
 
     work = df_sales.copy()
+    work["_spg_key"] = work["Nama_SPG"].astype("string").fillna("").map(_normalize_name)
+    work = work.loc[~work["_spg_key"].isin(_EMPTY_NAME_TOKENS)].copy()
+    if work.empty:
+        return pd.DataFrame()
+    work["Jumlah_Bungkus"] = pd.to_numeric(work["Jumlah_Bungkus"], errors="coerce").fillna(0)
+
+    # Nama tampilan: penulisan yang paling sering muncul untuk tiap nama ternormalisasi.
+    labels = (
+        work["Nama_SPG"].astype(str).str.strip()
+        .groupby(work["_spg_key"]).agg(lambda s: s.mode().iat[0])
+    )
+
     # A visit is a distinct date + location per SPG, not a location across all dates.
     work["_visit_key"] = (
         work["Tanggal_Date"].astype("string").fillna("") + "|" +
         work["Warkop_LKK"].astype("string").fillna("").str.strip().str.casefold()
     )
     work.loc[work["Warkop_LKK"].isna() | work["Warkop_LKK"].astype(str).str.strip().eq(""), "_visit_key"] = pd.NA
+
+    keys = ["Promotor", "_spg_key"] if by_team else ["_spg_key"]
     grouped = (
-        work.groupby(["Promotor", "Nama_SPG"], dropna=False)
+        work.groupby(keys, dropna=False)
         .agg(
             Total_Bungkus=("Jumlah_Bungkus", "sum"),
             Total_Transaksi=("Nama_Konsumen", "size"),
@@ -910,6 +936,15 @@ def build_productivity_report(df_sales: pd.DataFrame) -> pd.DataFrame:
         )
         .reset_index()
     )
+    grouped["Nama_SPG"] = grouped["_spg_key"].map(labels)
+    if not by_team:
+        teams = work.groupby("_spg_key")["Promotor"].agg(
+            lambda s: ", ".join(sorted({str(x).strip() for x in s.dropna() if str(x).strip()}))
+        )
+        team_count = work.groupby("_spg_key")["Promotor"].nunique()
+        grouped["Promotor"] = grouped["_spg_key"].map(teams)
+        grouped["Jumlah_Team"] = grouped["_spg_key"].map(team_count).astype(int)
+
     grouped["Kunjungan_Tercatat"] = grouped["Warkop_Unik"]
     grouped["Rata2_Bungkus_per_Kunjungan"] = (
         grouped["Total_Bungkus"] / grouped["Warkop_Unik"].replace(0, pd.NA)
@@ -929,7 +964,9 @@ def build_productivity_report(df_sales: pd.DataFrame) -> pd.DataFrame:
         * grouped["Rata2_Bungkus_per_Konsumen"].fillna(1)
     ).round(2)
 
-    return grouped.sort_values("Skor_Efisiensi", ascending=False)
+    lead = ["Promotor", "Nama_SPG"] if by_team else ["Nama_SPG", "Promotor", "Jumlah_Team"]
+    rest = [c for c in grouped.columns if c not in lead and c != "_spg_key"]
+    return grouped[lead + rest].sort_values("Skor_Efisiensi", ascending=False).reset_index(drop=True)
 
 
 def render_productivity_report(df_sales: pd.DataFrame) -> None:
@@ -939,18 +976,38 @@ def render_productivity_report(df_sales: pd.DataFrame) -> None:
         "dan per hari kerja. Skor efisiensi tinggi = produktif tanpa harus kerja lama."
     )
 
-    df_prod = build_productivity_report(df_sales)
+    # Satu baris per orang (lintas team) untuk metrik, Top 5 dan Bottom 5.
+    df_prod = build_productivity_report(df_sales, by_team=False)
     if df_prod.empty:
         st.info("Tidak ada data untuk menghitung produktivitas.")
         return
 
-    total_bks = int(df_prod["Total_Bungkus"].sum())
-    total_spg = len(df_prod)
-    rata_bks_spg = round(total_bks / total_spg, 1) if total_spg else 0
-    c1, c2, c3 = st.columns(3)
+    total_bks = int(pd.to_numeric(df_sales["Jumlah_Bungkus"], errors="coerce").fillna(0).sum())
+    bks_ber_nama = int(df_prod["Total_Bungkus"].sum())
+    total_spg = len(df_prod)                          # orang unik
+    spg_hari = int(df_prod["Hari_Aktif"].sum())       # orang x hari kerja
+    rata_bks_spg = round(bks_ber_nama / total_spg, 1) if total_spg else 0
+    rata_bks_spg_hari = round(bks_ber_nama / spg_hari, 1) if spg_hari else 0
+
+    c1, c2, c3, c4 = st.columns(4)
     c1.metric("Total Bungkus", f"{total_bks:,}")
-    c2.metric("SPG Aktif", total_spg)
-    c3.metric("Rata2 Bungkus/SPG", rata_bks_spg)
+    c2.metric("SPG Aktif", total_spg, help="Jumlah orang unik (nama dinormalisasi), bukan kombinasi team + SPG.")
+    c3.metric("Rata2 Bungkus/SPG", rata_bks_spg, help="Total bungkus periode ÷ jumlah SPG unik.")
+    c4.metric(
+        "Rata2 Bungkus/SPG/Hari", rata_bks_spg_hari,
+        help="Total bungkus ÷ jumlah SPG-hari (tiap SPG dihitung sekali per hari kerja). "
+             "Angka ini yang dibandingkan dengan target harian.",
+    )
+    st.caption(
+        f"Periode ini: {total_spg:,} SPG unik, {spg_hari:,} SPG-hari. "
+        "Rata2 Bungkus/SPG dihitung per periode, bukan per hari."
+    )
+    bks_tanpa_nama = total_bks - bks_ber_nama
+    if bks_tanpa_nama > 0:
+        st.warning(
+            f"{bks_tanpa_nama:,} bungkus tidak memiliki nama SPG sehingga tidak masuk "
+            "perhitungan rata-rata dan tabel di bawah. Periksa data input."
+        )
 
     st.markdown("#### 🏆 Top 5 SPG Paling Efisien")
     _render_toggle_table(
@@ -973,9 +1030,19 @@ def render_productivity_report(df_sales: pd.DataFrame) -> None:
     )
 
     st.markdown("#### 📊 Tabel Lengkap Produktivitas")
+    st.caption("Satu baris per orang; kolom Promotor berisi semua team tempat SPG bertugas.")
     _render_toggle_table(
         df_prod, "eval_adv_tbl_produktivitas",
         "Tabel Productivity per SPG",
+        width="stretch", hide_index=True,
+    )
+
+    st.markdown("#### 🧩 Detail Produktivitas per Team")
+    st.caption("Satu baris per kombinasi Team + SPG. SPG yang rotasi akan muncul di beberapa baris.")
+    _render_toggle_table(
+        build_productivity_report(df_sales, by_team=True),
+        "eval_adv_tbl_produktivitas_team",
+        "Tabel Productivity per Team + SPG",
         width="stretch", hide_index=True,
     )
 
@@ -2465,8 +2532,16 @@ def render_brand_performance(df_sales: pd.DataFrame) -> None:
     else:
         st.caption("Top 5 rokok asal BUMO untuk setiap merek terjual, diurutkan berdasarkan jumlah transaksi. Persentase dihitung dari seluruh transaksi BUMO valid pada merek tersebut.")
         for brand, group in df_bumo.groupby("Brand_Rokok", sort=True):
-            entries = [f"No. {int(row["Peringkat"])} - {row["Rokok_Asal_BUMO"]} ({int(row["Total_Transaksi"])} transaksi; {row["Persentase_%"]:.1f}%)"
-                       for _, row in group.iterrows()]
+            entries = [
+                (
+                    f"No. {int(row['Peringkat'])} - "
+                    f"{row['Rokok_Asal_BUMO']} "
+                    f"({int(row['Total_Transaksi'])} transaksi; "
+                    f"{row['Persentase_%']:.1f}%)"
+                )
+                for _, row in group.sort_values("Peringkat").iterrows()
+            ]
+            
             st.markdown(f"**{brand}**: " + "; ".join(entries) + ".")
         _render_toggle_table(
             df_bumo, "eval_adv_tbl_bumo",
