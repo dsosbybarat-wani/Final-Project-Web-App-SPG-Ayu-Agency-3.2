@@ -147,7 +147,7 @@ class SupabaseEntrySyncTests(unittest.TestCase):
             }
 
             with patch.multiple(reportspg, **overrides), patch(
-                "restore_crash_recovery.JOURNAL", journal_path
+                "integrity.JOURNAL", journal_path
             ):
                 replay_supabase_entries_into_local()
                 replay_supabase_entries_into_local()

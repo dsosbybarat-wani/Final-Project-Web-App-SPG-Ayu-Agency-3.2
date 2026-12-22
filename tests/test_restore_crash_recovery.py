@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import restore_crash_recovery as recovery
+import integrity as recovery
 
 
 class RestoreCrashRecoveryTests(unittest.TestCase):

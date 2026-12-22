@@ -307,7 +307,7 @@ class GoogleSheetBackupTests(unittest.TestCase):
                     for name, filename in path_overrides.items()
                 },
             ), patch(
-                "restore_crash_recovery.JOURNAL",
+                "integrity.JOURNAL",
                 Path(directory) / "restore.json",
             ):
                 result = reportspg.restore_supabase_backup(snapshot)
