@@ -12850,6 +12850,8 @@ def _run_app_body():
 
         # Pilih atau kunci titik LKK, termasuk verifikasi koordinat dan duplikasi.
         st.markdown('<div class="section-title">📍 Titik Kunjungan Lapangan</div>', unsafe_allow_html=True)
+        # Tempat tombol peta; diisi setelah kecamatan tujuan dipilih.
+        map_slot = st.container()
         with st.container(border=True):
             col_sync_1, col_sync_2 = st.columns([0.78, 0.22])
             status_map_sup = load_warkop_visit_status_map()
@@ -12955,10 +12957,11 @@ def _run_app_body():
             )
 
 
-            render_lkk_scheduled_map(
-                st.session_state.get("kota_kab", ""), kecamatan_pilihan, filtered_warkop_list,
-                df_master_excel, status_map_sup, user_lat if gps_available else None,
-                user_lon if gps_available else None)
+            with map_slot:
+                render_lkk_scheduled_map(
+                    st.session_state.get("kota_kab", ""), kecamatan_pilihan,
+                    df_master_excel, status_map_sup, user_lat if gps_available else None,
+                    user_lon if gps_available else None)
 
             is_manual_lkk = (nama_warkop_manual == MANUAL_LKK_SENTINEL)
             manual_lkk_nama = ""
@@ -15343,16 +15346,72 @@ def _lkk_render_apply_correction(report, history):
             st.rerun()
 
 
-def render_lkk_scheduled_map(kota, kecamatan, names, df_master, status_map, user_lat, user_lon):
-    """Peta semua Warkop/LKK pada daftar pilihan; tersembunyi sampai tombol mata ditekan."""
+def _lkk_light_map_html(points, user_pos):
+    """Peta raster Leaflet: ringan di HP, ketukan titik tidak memuat ulang aplikasi."""
+    data = json.dumps({"points": points, "me": user_pos}, ensure_ascii=False).replace("<", "\\u003c")
+    return """<!DOCTYPE html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<style>body{margin:0;font-family:sans-serif}#map{height:240px;border-radius:8px}
+#info{padding:8px 2px}#info b{display:block;margin-bottom:8px}
+#info a{display:inline-block;width:47%;margin-right:2%;padding:10px 0;text-align:center;
+border:1px solid #bbb;border-radius:8px;text-decoration:none;color:#222;font-size:14px}</style></head>
+<body><div id="map"></div><div id="info">Ketuk titik untuk navigasi.</div>
+<script>
+var D = __DATA__;
+var info = document.getElementById("info");
+if (!window.L) {
+  info.textContent = "Peta gagal dimuat. Periksa koneksi internet.";
+} else {
+  var map = L.map("map", {preferCanvas: true, zoomAnimation: false, fadeAnimation: false, markerZoomAnimation: false});
+  L.tileLayer("https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png",
+    {maxZoom: 19, updateWhenIdle: true, keepBuffer: 1,
+     attribution: "&copy; OpenStreetMap &copy; CARTO"}).addTo(map);
+  function link(label, url) {
+    var a = document.createElement("a");
+    a.textContent = label; a.href = url; a.target = "_blank"; a.rel = "noopener";
+    return a;
+  }
+  var chosen = null;
+  var bounds = D.points.map(function (p) {
+    var m = L.circleMarker([p.lat, p.lon], {radius: 10, color: "#fff", weight: 2,
+      fillColor: p.status === "WAJIB" ? "#dc3c32" : "#286ee6", fillOpacity: 1}).addTo(map);
+    m.on("click", function () {
+      if (chosen) { chosen.setStyle({color: "#fff", weight: 2}); }
+      chosen = m.setStyle({color: "#111", weight: 4});
+      var target = p.lat.toFixed(6) + "," + p.lon.toFixed(6);
+      var title = document.createElement("b");
+      title.textContent = "[" + p.status + "] " + p.nama;
+      info.textContent = "";
+      info.append(title,
+        link("\\ud83d\\udccd Lihat Lokasi", "https://www.google.com/maps/search/?api=1&query=" + target),
+        link("\\ud83e\\udded Petunjuk Arah", "https://www.google.com/maps/dir/?api=1&destination=" + target + "&travelmode=driving"));
+    });
+    return [p.lat, p.lon];
+  });
+  if (D.me) {
+    L.circleMarker(D.me, {radius: 7, color: "#fff", weight: 2, fillColor: "#14a046", fillOpacity: 1, interactive: false}).addTo(map);
+  }
+  map.fitBounds(bounds, {padding: [20, 20], maxZoom: 16});
+}
+</script></body></html>""".replace("__DATA__", data)
+
+
+@st.fragment
+def render_lkk_scheduled_map(kota, kecamatan, df_master, status_map, user_lat, user_lon):
+    """Peta semua Warkop/LKK di kecamatan terpilih; tersembunyi sampai tombol peta ditekan."""
     import math
-    import pydeck as pdk
+    import streamlit.components.v1 as components
+
+    def toggle():
+        st.session_state["lkk_map_show"] = not st.session_state.get("lkk_map_show", False)
 
     show = st.session_state.get("lkk_map_show", False)
-    if st.button("👁️", key="lkk_map_eye", type="primary" if show else "secondary",
-                 help="Tampilkan atau sembunyikan peta titik Warkop/LKK"):
-        st.session_state["lkk_map_show"] = not show
-        st.rerun()
+    # on_click di dalam fragment: hanya bagian peta yang dimuat ulang.
+    aksi = "Sembunyikan" if show else "Lihat"
+    st.button(f"🗺️ {aksi} Semua Titik LKK/Warkop di Kecamatan {kecamatan}", key="lkk_map_toggle",
+              type="primary" if show else "secondary", on_click=toggle, width="stretch")
     if not show or df_master.empty:
         return
 
@@ -15361,6 +15420,9 @@ def render_lkk_scheduled_map(kota, kecamatan, names, df_master, status_map, user
     city = str(kota or "").strip().casefold()
     area = area[area["Kota"].astype(str).str.strip().str.casefold() == city]
     area_names = area["Nama Warkop / LKK"].astype(str).str.strip().str.casefold()
+
+    names = area["Nama Warkop / LKK"].dropna().astype(str).str.strip()
+    names = names[(names != "") & ~names.str.casefold().duplicated()]
 
     points, missing = [], []
     for name in names:
@@ -15374,46 +15436,17 @@ def render_lkk_scheduled_map(kota, kecamatan, names, df_master, status_map, user
             continue
         status = get_warkop_visit_status(kota, kecamatan, name, status_map)
         wajib = status == VISIT_STATUS_WAJIB
-        points.append({"nama": str(name), "status": "WAJIB" if wajib else "OPSI", "lat": lat, "lon": lon,
-                       "color": [220, 60, 50] if wajib else [40, 110, 230]})
+        points.append({"nama": str(name), "status": "WAJIB" if wajib else "OPSI", "lat": lat, "lon": lon})
 
     if not points:
-        st.info("Tidak ada titik dengan koordinat valid pada daftar ini.")
+        st.info("Tidak ada titik dengan koordinat valid di kecamatan ini.")
         return
 
-    layers = [pdk.Layer("ScatterplotLayer", points, id="lkk_titik", get_position="[lon, lat]",
-                        get_fill_color="color", get_radius=20, radius_min_pixels=9, radius_max_pixels=12,
-                        stroked=True, get_line_color=[255, 255, 255], line_width_min_pixels=2, pickable=True)]
-    if user_lat is not None and user_lon is not None:
-        layers.append(pdk.Layer("ScatterplotLayer", [{"lat": user_lat, "lon": user_lon}], id="posisi_saya",
-                                get_position="[lon, lat]", get_fill_color=[20, 160, 70],
-                                get_radius=15, radius_min_pixels=6, radius_max_pixels=8))
-    lats, lons = [p["lat"] for p in points], [p["lon"] for p in points]
-    span = max(max(lats) - min(lats), max(lons) - min(lons))
-    zoom = 15 if span < 0.008 else 14 if span < 0.016 else 13 if span < 0.035 else 12 if span < 0.07 else 11
-    st.caption(f"🔴 Wajib · 🔵 Opsi · 🟢 Posisi Anda. {len(points)} titik. Ketuk titik untuk navigasi.")
-    event = st.pydeck_chart(
-        pdk.Deck(layers=layers, map_style="road", tooltip={"text": "[{status}] {nama}"},
-                 initial_view_state=pdk.ViewState(latitude=(max(lats) + min(lats)) / 2,
-                                                  longitude=(max(lons) + min(lons)) / 2, zoom=zoom)),
-        on_select="rerun", selection_mode="single-object",
-        key=f"lkk_map_{district}_{st.session_state.get('sup_filter_kategori_warkop', '')}")
+    me = [user_lat, user_lon] if user_lat is not None and user_lon is not None else None
+    st.caption(f"🔴 Wajib · 🔵 Opsi · 🟢 Posisi Anda. {len(points)} titik.")
+    components.html(_lkk_light_map_html(points, me), height=345)
     if missing:
         st.caption("Tanpa titik (koordinat kosong/ganda): " + ", ".join(missing))
-
-    selection = getattr(event, "selection", None) or {}
-    picked = (selection.get("objects") or {}).get("lkk_titik") or []
-    if not picked:
-        return
-    point = picked[0]
-    st.markdown(f"**📍 [{point['status']}] {point['nama']}**")
-    target = f"{float(point['lat']):.6f},{float(point['lon']):.6f}"
-    left, right = st.columns(2)
-    left.link_button("📍 Lihat Lokasi", "https://www.google.com/maps/search/?api=1&query=" + target,
-                     use_container_width=True)
-    right.link_button("🧭 Petunjuk Arah",
-                      "https://www.google.com/maps/dir/?api=1&destination=" + target + "&travelmode=driving",
-                      use_container_width=True)
 
 
 def render_admin_lkk_mismatch():
