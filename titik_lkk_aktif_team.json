@@ -2435,6 +2435,34 @@
       "akurasi_meter": 28.4,
       "nama_supervisi": "Naufal",
       "status_kunjungan": "Opsional"
+    },
+    {
+      "team": "Team Super AA 2",
+      "kota": "Gresik",
+      "kecamatan": "Benjeng",
+      "warkop": "Sedulur Tunggal Kopi (pak Roe)",
+      "alamat": "Raya Benjeng",
+      "status_kunjungan": "Opsional",
+      "nama_supervisi": "Alfi",
+      "latitude": -7.259071695818207,
+      "longitude": 112.69609707142065,
+      "akurasi_meter": 40.0,
+      "tanggal": "2026-12-21",
+      "locked_at": "2026-12-21 09:47:30 (WIB)"
     }
-  ]
+  ],
+  "team super aa 2": {
+    "kota": "Gresik",
+    "kecamatan": "Benjeng",
+    "warkop": "Sedulur Tunggal Kopi (pak Roe)",
+    "alamat": "Raya Benjeng",
+    "status_kunjungan": "Opsional",
+    "nama_supervisi": "Alfi",
+    "latitude": -7.259071695818207,
+    "longitude": 112.69609707142065,
+    "akurasi_meter": 40.0,
+    "team": "Team Super AA 2",
+    "tanggal": "2026-12-21",
+    "locked_at": "2026-12-21 09:47:30 (WIB)"
+  }
 }

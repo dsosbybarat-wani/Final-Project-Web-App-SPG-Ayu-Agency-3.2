@@ -1,4 +1,7 @@
 import hashlib
+import fcntl
+import tempfile
+from contextlib import contextmanager
 import hmac
 import json
 import os
@@ -722,6 +725,39 @@ def _backup_schedule_change(reason: str) -> None:
             st.warning(f"Jadwal tersimpan, tetapi backup tertunda: {exc}")
 
 
+@contextmanager
+def _schedule_file_guard():
+    lock_path = os.path.abspath(SCHEDULE_FILE) + ".integrity.lock"
+    with open(lock_path, "a+b") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
+def _schedule_pair_store():
+    from ayu_integrity_phase1 import PairedScheduleStore
+    return PairedScheduleStore(os.path.abspath(SCHEDULE_FILE) + ".pair.journal")
+
+
+def recover_schedule_pair():
+    with _schedule_file_guard():
+        recovered = _schedule_pair_store().recover()
+    if recovered:
+        st.cache_data.clear()
+    return recovered
+
+
+def _commit_schedule_pair(frame, details):
+    excel = BytesIO()
+    frame.to_excel(excel, index=False, engine="openpyxl")
+    payload = json.dumps(details, ensure_ascii=False, indent=2, default=str).encode("utf-8")
+    with _schedule_file_guard():
+        _schedule_pair_store().replace({SCHEDULE_FILE: excel.getvalue(), SCHEDULE_DETAIL_FILE: payload})
+    st.cache_data.clear()
+
+
 def schedule_last_updated_label() -> str:
     mtimes = []
     for path in (SCHEDULE_FILE, SCHEDULE_DETAIL_FILE):
@@ -888,64 +924,17 @@ def save_details(details):
 
 
 def save_schedule_with_details(frame, details, *, allow_historical_revision=False):
-    """Save schedule and details together; restore originals on write failure.
-
-    This protects against ordinary write errors, not abrupt power loss or
-    concurrent writers in separate server processes.
-    """
-    import tempfile
-    import threading
-    if not allow_historical_revision and not _past_schedule_is_safe(frame, details):
-        return False
-    if not hasattr(save_schedule_with_details, "_lock"):
-        save_schedule_with_details._lock = threading.RLock()
-    with save_schedule_with_details._lock:
-        paths = (SCHEDULE_FILE, SCHEDULE_DETAIL_FILE)
-        originals = {}
-        try:
-            for path in paths:
-                with open(path, "rb") as source:
-                    originals[path] = source.read()
-        except FileNotFoundError:
-            for path in paths:
-                if path not in originals and not os.path.exists(path):
-                    originals[path] = None
-            for path in paths:
-                if path not in originals:
-                    with open(path, "rb") as source:
-                        originals[path] = source.read()
-        try:
-            write_dataframe_atomic(frame, SCHEDULE_FILE)
-            write_json_atomic(SCHEDULE_DETAIL_FILE, details)
-        except Exception as exc:
-            rollback_errors = []
-            for path in paths:
-                try:
-                    previous = originals[path]
-                    if previous is None:
-                        if os.path.exists(path):
-                            os.remove(path)
-                    else:
-                        directory = os.path.dirname(os.path.abspath(path))
-                        with tempfile.NamedTemporaryFile(dir=directory, delete=False) as temp:
-                            temp.write(previous)
-                            temp_path = temp.name
-                        try:
-                            os.replace(temp_path, path)
-                        finally:
-                            if os.path.exists(temp_path):
-                                os.remove(temp_path)
-                except Exception as rollback_exc:
-                    rollback_errors.append(str(rollback_exc))
-            st.cache_data.clear()
-            message = f"Gagal menyimpan jadwal dan detail: {exc}"
-            if rollback_errors:
-                message += "; rollback juga gagal: " + "; ".join(rollback_errors)
-            st.error(message)
+    """Commit Excel and JSON with a durable roll-forward journal and process lock."""
+    try:
+        recover_schedule_pair()
+        if not allow_historical_revision and not _past_schedule_is_safe(frame, details):
             return False
-        st.cache_data.clear()
-        _backup_schedule_change("Jadwal dan Detail SPG")
-        return True
+        _commit_schedule_pair(frame, details)
+    except Exception as exc:
+        st.error(f"Gagal menyimpan jadwal dan detail: {exc}. Periksa jurnal pemulihan sebelum mencoba ulang.")
+        return False
+    _backup_schedule_change("Jadwal dan Detail SPG")
+    return True
 
 def team_mapping():
     defaults = {f"Team SPG {number}": f"Team SPG {number}" for number in range(1, 21)}

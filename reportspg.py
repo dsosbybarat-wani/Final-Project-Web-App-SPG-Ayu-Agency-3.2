@@ -75,6 +75,11 @@ from schedule_entry import (
     schedule_last_updated_label,
 )
 from team_brand_sync import resolve_team_allowed_brands
+from import_rekap_excel import render_import_rekap_excel, render_import_supabase_csv
+from import_supabase_frame import (
+    render_import_supabase_csv_with_mode,
+    render_import_supabase_frame,
+)
 
 # ====================================================
 # KONFIGURASI APLIKASI, NAMA FILE, DAN SKEMA DATA
@@ -160,6 +165,7 @@ DEFAULT_HARGA_KONSUMEN = {
 
 EXPECTED_COLUMNS = [
     "Waktu",
+    "Transaction_ID",
     "Promotor",
     "Plat_Mobil",
     "Nama_SPG",
@@ -191,6 +197,7 @@ SNAPSHOT_COLUMNS = ("Harga_Konsumen", "Omset_Rp", "Target_SPG_Snapshot", "Target
 
 EXPECTED_SUPERVISI_COLUMNS = [
     "Waktu",
+    "Transaction_ID",
     "Promotor",
     "Nama_Supervisi",
     "Plat_Mobil",
@@ -243,11 +250,11 @@ DEFAULT_TARGET_RULES = {
     "Forte Fuji Apple 20": {"target_spg": 30, "target_team": 60, "group": "Forte"},
     "Forte Hokkaido Melon 20": {"target_spg": 30, "target_team": 60, "group": "Forte"},
     "LA Lights 16": {"target_spg": 40, "target_team": 80},
-    "LA Ice 16": {"target_spg": 40, "target_team": 80, "group": "LA_Family"},
-    "LA Ice Purple Boost 16": {"target_spg": 40, "target_team": 80, "group": "LA_Family"},
-    "LA Ice Mangoboost 16": {"target_spg": 40, "target_team": 80, "group": "LA_Family"},
-    "LA Bold 16": {"target_spg": 40, "target_team": 80, "group": "Bold_Family"},
-    "LA Bold 20": {"target_spg": 40, "target_team": 80, "group": "Bold_Family"},
+    "LA Ice 16": {"target_spg": 50, "target_team": 100, "group": "LA_Bold_Combined"},
+    "LA Ice Purple Boost 16": {"target_spg": 50, "target_team": 100, "group": "LA_Bold_Combined"},
+    "LA Ice Mangoboost 16": {"target_spg": 50, "target_team": 100, "group": "LA_Bold_Combined"},
+    "LA Bold 16": {"target_spg": 50, "target_team": 100, "group": "LA_Bold_Combined"},
+    "LA Bold 20": {"target_spg": 50, "target_team": 100, "group": "LA_Bold_Combined"},
     "LA Bold 16 - Venue Shamrock": {"target_spg": 25, "target_team": 50, "group": "Venue_Shamrock"},
     "LA Bold 20 - Venue Shamrock": {"target_spg": 25, "target_team": 50, "group": "Venue_Shamrock"},
 }
@@ -259,6 +266,7 @@ TARGET_GROUP_LABELS = {
     "Forte": "Forte (Gabungan)",
     "LA_Family": "LA Ice (Gabungan)",
     "Bold_Family": "Bold (Gabungan)",
+    "LA_Bold_Combined": "LA Ice & LA Bold (Gabungan)",
     "Venue_Shamrock": "Venue_Shamrock (Gabungan)",
 }
 TARGET_GROUP_OPTIONS = {
@@ -269,6 +277,7 @@ TARGET_GROUP_OPTIONS = {
     "Forte": TARGET_GROUP_LABELS["Forte"],
     "LA_Family": TARGET_GROUP_LABELS["LA_Family"],
     "Bold_Family": TARGET_GROUP_LABELS["Bold_Family"],
+    "LA_Bold_Combined": TARGET_GROUP_LABELS["LA_Bold_Combined"],
     "Venue_Shamrock": TARGET_GROUP_LABELS["Venue_Shamrock"],
 }
 
@@ -464,12 +473,12 @@ def parse_uploaded_sales_file(uploaded_file) -> pd.DataFrame:
     if "Usia" in df.columns and "Range_Umur" not in df.columns:
         df = df.rename(columns={"Usia": "Range_Umur"})
 
-    legacy_required = [c for c in EXPECTED_COLUMNS if c not in SNAPSHOT_COLUMNS]
+    legacy_required = [c for c in EXPECTED_COLUMNS if c not in SNAPSHOT_COLUMNS and c != "Transaction_ID"]
     missing_cols = [col for col in legacy_required if col not in df.columns]
     if missing_cols:
         raise ValueError(f"Kolom wajib tidak ditemukan: {', '.join(missing_cols)}")
 
-    for col in SNAPSHOT_COLUMNS:
+    for col in (*SNAPSHOT_COLUMNS, "Transaction_ID"):
         if col not in df.columns:
             df[col] = pd.NA
     df = df[EXPECTED_COLUMNS].copy()
@@ -1919,6 +1928,7 @@ def validate_restore_csv_rows(rows, expected_columns, dataset_name):
     required = set(expected_columns)
     if dataset_name == "rekap_laporan":
         required -= set(SNAPSHOT_COLUMNS)
+    required.discard("Transaction_ID")
     missing = required - set(header)
     if missing:
         raise RuntimeError(f"Backup {dataset_name} kehilangan kolom: {sorted(missing)}")
@@ -2085,12 +2095,22 @@ def _merge_snapshot_rows(local_rows, snapshot_rows, dataset_name):
             selected = columns
         return tuple(_norm_entry_cell(row.get(column, "")) for column in selected)
 
-    records = {}
-    for row in local_df.to_dict("records"):
-        records[row_key(row)] = row
-    for row in snapshot_df.to_dict("records"):
-        records[row_key(row)] = row
-    merged = pd.DataFrame(records.values(), columns=columns)
+    # Preserve multiplicity: identical legacy rows can be separate real transactions.
+    # Snapshot wins for the overlapping occurrences, but surplus local rows survive.
+    from collections import Counter
+    def fingerprint(row):
+        return tuple(_norm_entry_cell(row.get(col, "")) for col in columns)
+    local_records = local_df.to_dict("records")
+    snapshot_records = snapshot_df.to_dict("records")
+    snapshot_counts = Counter(fingerprint(row) for row in snapshot_records)
+    seen_local = Counter()
+    merged_records = list(snapshot_records)
+    for row in local_records:
+        identity = fingerprint(row)
+        seen_local[identity] += 1
+        if seen_local[identity] > snapshot_counts[identity]:
+            merged_records.append(row)
+    merged = pd.DataFrame(merged_records, columns=columns)
     return df_to_sheet_rows(merged)
 
 
@@ -2361,6 +2381,7 @@ def restore_supabase_backup(
     safety_snapshot = _write_restore_safety_snapshot()
     from restore_crash_recovery import restore_files_durable
     restore_files_durable(file_contents)
+    recover_transaction_journal()
     st.cache_data.clear()
     st.cache_resource.clear()
     refresh_target_rules()
@@ -2454,6 +2475,13 @@ def auto_restore_from_supabase_on_startup() -> dict:
             )
         except Exception as exc:
             result["replay_error"] = str(exc)
+    try:
+        if result.get("replay_error"):
+            raise RuntimeError("Replay gagal; sinkronisasi jurnal ditunda demi keamanan.")
+        recover_transaction_journal()
+        flush_transaction_journal()
+    except Exception as exc:
+        result["transaction_journal_warning"] = str(exc)
     os.environ[_AUTO_RESTORE_ENV_KEY] = json.dumps(result)
     return result
 
@@ -2646,7 +2674,13 @@ def enqueue_supabase_entry(
     if previous_data is not None and not isinstance(previous_data, dict):
         raise ValueError("Data sebelumnya harus berupa object.")
     identity_data = previous_data if previous_data is not None else data
-    identity = str(record_id or _stable_entry_record_id(entry_type, identity_data))
+    if operation in ("update", "delete"):
+        candidate = str(identity_data.get("Transaction_ID") or "").strip()
+        try:
+            uuid.UUID(candidate)
+        except (ValueError, TypeError, AttributeError):
+            raise ValueError("UPDATE/DELETE memerlukan Transaction_ID UUID valid; data historis harus dimigrasikan secara aman.")
+    identity = str(record_id or identity_data.get("Transaction_ID") or _stable_entry_record_id(entry_type, identity_data))
 
     entry = {
         "id": str(uuid.uuid4()),
@@ -2757,7 +2791,12 @@ def replay_supabase_entries_into_local(since: str | None = None) -> dict:
             headers=headers,
             timeout=(10, 60),
         )
-        response.raise_for_status()
+        if not response.ok:
+            # Tampilkan pesan asli PostgREST (mis. kolom tidak ada) agar penyebab 400 terlihat.
+            raise RuntimeError(
+                f"Supabase app_entries menolak permintaan ({response.status_code}): "
+                f"{response.text[:500]}"
+            )
         page = response.json()
         if not isinstance(page, list):
             raise RuntimeError("Format respons app_entries tidak valid.")
@@ -2807,31 +2846,54 @@ def replay_supabase_entries_into_local(since: str | None = None) -> dict:
                 previous if isinstance(previous, dict) else item["data"], columns
             )
             target_key = _entry_dedupe_key(lookup, key_columns)
-            match_index = next(
-                (
-                    index for index, row in enumerate(records)
-                    if _entry_dedupe_key(row, key_columns) == target_key
-                ),
-                None,
-            )
-            if operation == "update" and match_index is None:
-                updated_key = _entry_dedupe_key(data, key_columns)
-                match_index = next(
-                    (
-                        index for index, row in enumerate(records)
-                        if _entry_dedupe_key(row, key_columns) == updated_key
-                    ),
-                    None,
+            # Fail closed: legacy placeholder IDs are not stable identities.
+            import uuid
+            def valid_uuid(value):
+                try:
+                    uuid.UUID(str(value).strip())
+                    return True
+                except (ValueError, TypeError, AttributeError):
+                    return False
+
+            identity = lookup.get("Transaction_ID")
+            new_identity = data.get("Transaction_ID")
+            record_identity = item.get("record_id")
+            if valid_uuid(identity):
+                tx_id = str(identity).strip()
+            elif valid_uuid(record_identity):
+                tx_id = str(record_identity).strip()
+            elif valid_uuid(new_identity):
+                tx_id = str(new_identity).strip()
+            else:
+                tx_id = None
+
+            if tx_id:
+                matches = [i for i, row in enumerate(records)
+                           if valid_uuid(row.get("Transaction_ID"))
+                           and str(row.get("Transaction_ID")).strip() == tx_id]
+            else:
+                # Only legacy rows may be compared by composite key.
+                matches = [i for i, row in enumerate(records)
+                           if not valid_uuid(row.get("Transaction_ID"))
+                           and _entry_dedupe_key(row, key_columns) == target_key]
+
+            if len(matches) > 1:
+                raise RuntimeError(
+                    f"Replay dihentikan: identitas ambigu pada {entry_type}, "
+                    f"operasi {operation}; {len(matches)} baris cocok."
                 )
+            match_index = matches[0] if matches else None
             if operation == "delete":
-                if match_index is not None:
-                    records.pop(match_index)
-                    summary["deleted"][entry_type] += 1
+                if match_index is None:
+                    raise RuntimeError(f"Replay DELETE tanpa target: {entry_type}")
+                records.pop(match_index)
+                summary["deleted"][entry_type] += 1
             elif operation == "update":
                 if match_index is None:
-                    records.append(data)
-                else:
-                    records[match_index] = data
+                    raise RuntimeError(f"Replay UPDATE tanpa target: {entry_type}")
+                if tx_id and valid_uuid(data.get("Transaction_ID")) and str(data["Transaction_ID"]).strip() != tx_id:
+                    raise RuntimeError(f"Replay UPDATE mengubah identitas: {entry_type}")
+                records[match_index] = data
                 summary["updated"][entry_type] += 1
             elif match_index is None:
                 records.append(data)
@@ -6091,6 +6153,49 @@ def _map_layers_for_mode(layers: list, mode: str) -> list:
     ]
 
 
+def _gps_distance_m(lat1, lon1, lat2, lon2):
+    """Haversine meters, None for invalid coordinates."""
+    try:
+        values = [float(x) for x in (lat1, lon1, lat2, lon2)]
+        if not all(math.isfinite(x) for x in values):
+            return None
+        a, b, c, d = map(math.radians, values)
+        delta = math.sin((c-a)/2)**2 + math.cos(a)*math.cos(c)*math.sin((d-b)/2)**2
+        return 6371000 * 2 * math.asin(min(1, math.sqrt(delta)))
+    except (ValueError, TypeError):
+        return None
+
+
+def _gps_anomaly_table(spg_points, supervisor_points, master_points):
+    """Read-only audit; only unique name+district master matches are trusted."""
+    if master_points.empty:
+        return pd.DataFrame()
+    master = {}
+    for _, r in master_points.iterrows():
+        key = (str(r.get("Nama", "")).strip().casefold(), str(r.get("Sektor", "")).strip().casefold())
+        master.setdefault(key, []).append(r)
+    entries = []
+    sources = [("SPG", spg_points, "Warkop_LKK", "Nama_SPG"),
+               ("Supervisi", supervisor_points, "Warkop_LKK", "Nama_Supervisi")]
+    for source, frame, location_field, person_field in sources:
+        if frame.empty:
+            continue
+        for _, r in frame.iterrows():
+            name = str(r.get(location_field, r.get("Nama_Warkop", ""))).strip()
+            district = str(r.get("Kecamatan", r.get("Sektor", ""))).strip()
+            matches = master.get((name.casefold(), district.casefold()), [])
+            if len(matches) != 1:
+                continue
+            m = matches[0]
+            distance = _gps_distance_m(r.get("Latitude"), r.get("Longitude"), m.get("Latitude"), m.get("Longitude"))
+            if distance is not None and distance > 100:
+                entries.append({"Sumber": source, "Tanggal": str(r.get("Tanggal", "")),
+                                "Petugas": str(r.get(person_field, "")), "Warkop/LKK": name,
+                                "Kecamatan": district, "Jarak ke Master (m)": round(distance, 1),
+                                "Catatan": "ANOMALI >100 m - Perlu verifikasi GPS/master"})
+    return pd.DataFrame(entries)
+
+
 def render_admin_map():
     import pydeck as pdk
 
@@ -6704,6 +6809,24 @@ def render_admin_map():
                     pitch=pitch,
                 )
 
+            selected_master = st.session_state.get("quick_master_point")
+            if isinstance(selected_master, dict):
+                selected_layer = pdk.Layer(
+                    "ScatterplotLayer", id="layer_quick_master_yellow",
+                    data=[selected_master],
+                    get_position=["Longitude", "Latitude"],
+                    get_fill_color=[255, 215, 0, 255],
+                    get_line_color=[90, 65, 0, 255],
+                    stroked=True, line_width_min_pixels=3,
+                    get_radius=85, radius_min_pixels=12,
+                    radius_max_pixels=22, pickable=True,
+                )
+                deck_layers = list(deck_layers) + [selected_layer]
+                view_state = pdk.ViewState(
+                    latitude=selected_master["Latitude"],
+                    longitude=selected_master["Longitude"], zoom=15, pitch=0,
+                )
+
             deck_map = pdk.Deck(
                 layers=deck_layers,
                 map_style="road",
@@ -6954,38 +7077,129 @@ def render_admin_map():
     st.markdown("---")
     with st.container(border=True):
         st.markdown("### 🔎 Quick Search Warkop / LKK")
-        st.caption(
-            "Cari nama Warkop/LKK dari seluruh data geotag, lalu buka lokasinya "
-            "langsung di Google Maps."
-        )
-        search_query = st.text_input(
-            "Nama Warkop / LKK",
-            key="peta_quick_search_warkop",
-            placeholder="Ketik nama Warkop atau LKK...",
-        )
-
-        if not search_query.strip():
-            st.info("Masukkan nama Warkop/LKK untuk menampilkan hasil pencarian.")
+        st.caption("Ketik minimal 3 huruf untuk mencari dari master Warkop/LKK. Pilih hasil untuk melihat titik kuning pada peta.")
+        query = st.text_input("Nama Warkop / LKK", key="peta_quick_search_warkop", placeholder="Minimal 3 huruf...").strip()
+        if len(query) < 3:
+            if st.session_state.pop("quick_master_point", None) is not None:
+                st.rerun()
+            st.info("Ketik minimal 3 huruf untuk melihat hasil.")
         else:
-            search_results = _prepare_warkop_quick_search_results(
-                df_warkop_search,
-                search_query,
-            )
-            if search_results.empty:
-                st.warning("Warkop/LKK tidak ditemukan atau belum memiliki koordinat valid.")
+            master = load_master_lokasi_excel()
+            matches = master[master["Nama Warkop / LKK"].str.contains(query, case=False, regex=False, na=False)].copy() if not master.empty else pd.DataFrame()
+            if matches.empty:
+                st.warning("Nama Warkop/LKK tidak ditemukan pada master.")
             else:
-                st.caption(f"Ditemukan {len(search_results)} Warkop/LKK.")
-                st.dataframe(
-                    search_results,
-                    width="stretch",
-                    hide_index=True,
-                    column_config={
-                        "Google Maps": st.column_config.LinkColumn(
-                            "Google Maps",
-                            display_text="Buka Maps 📍",
-                        )
-                    },
-                )
+                matches = matches.head(100).reset_index(drop=True)
+                labels = [f"{r['Nama Warkop / LKK']} | {r['Kecamatan']} | {r['Kota']} | #{i+1}" for i, r in matches.iterrows()]
+                chosen = st.selectbox("Pilih Warkop/LKK", range(len(labels)), format_func=lambda i: labels[i], key="quick_search_master_choice")
+                selected = matches.iloc[chosen]
+                name = str(selected["Nama Warkop / LKK"]).strip()
+                district = str(selected["Kecamatan"]).strip()
+                geo_matches = df_warkop_search[
+                    (df_warkop_search["Nama"].astype(str).str.strip().str.casefold() == name.casefold()) &
+                    (df_warkop_search["Sektor"].astype(str).str.strip().str.casefold() == district.casefold())
+                ] if not df_warkop_search.empty else pd.DataFrame()
+                if len(geo_matches) != 1:
+                    st.warning("Koordinat master tidak ditemukan atau ada beberapa titik dengan nama dan kecamatan yang sama. Periksa master.")
+                else:
+                    point = geo_matches.iloc[0]
+                    lat = _normalize_map_coordinate(point.get("Latitude"), "latitude")
+                    lon = _normalize_map_coordinate(point.get("Longitude"), "longitude")
+                    if math.isfinite(lat) and math.isfinite(lon):
+                        selected_point = {"Latitude": lat, "Longitude": lon, "Nama": name,
+                                          "Sektor": district, "Tooltip_Text": f"🟡 Warkop/LKK: {name}"}
+                        if st.session_state.get("quick_master_point") != selected_point:
+                            st.session_state["quick_master_point"] = selected_point
+                            st.rerun()
+                        st.success(f"🟡 Titik {name} ditandai kuning pada peta utama di atas.")
+                    else:
+                        st.warning("Koordinat master belum valid.")
+
+
+    with st.expander("⚠️ Daftar Anomali GPS (>100 meter)", expanded=False):
+        st.caption("Pemeriksaan read-only. Jarak dihitung ke titik master yang cocok secara unik berdasarkan nama dan kecamatan. Tidak otomatis mengubah nilai SPG.")
+        anomalies = _gps_anomaly_table(df_filtered_map, df_supervisi_map, df_warkop_search)
+        if anomalies.empty:
+            st.info("Tidak ada anomali terverifikasi dari pasangan data yang dapat dicocokkan. Data yang tidak cocok dengan master belum dinilai.")
+        else:
+            st.caption("Pilih Warkop/LKK untuk otomatis memilih seluruh catatan anomali terkait.")
+            names = sorted(set(anomalies[["Warkop/LKK", "Kecamatan"]].drop_duplicates().itertuples(index=False, name=None)))
+            options = [None] + names
+            selected_warkop = st.selectbox(
+                "Pilih Warkop/LKK anomali", options,
+                format_func=lambda pair: "Semua Warkop/LKK (pilih manual)" if pair is None else f"{pair[0]} | {pair[1]}",
+                key="gps_anomaly_warkop_choice")
+            filtered_anomalies = anomalies.copy()
+            if selected_warkop is not None:
+                filtered_anomalies = anomalies[
+                    (anomalies["Warkop/LKK"] == selected_warkop[0]) &
+                    (anomalies["Kecamatan"] == selected_warkop[1])].copy()
+                st.success(f"{len(filtered_anomalies)} catatan anomali terpilih otomatis.")
+            view = filtered_anomalies.reset_index(drop=True).copy()
+            view.insert(0, "Pilih", selected_warkop is not None)
+            edited = st.data_editor(view, key="gps_anomaly_selection", hide_index=True,
+                                    width="stretch", num_rows="fixed",
+                                    disabled=[c for c in view.columns if c != "Pilih"],
+                                    column_config={"Pilih": st.column_config.CheckboxColumn("Pilih", default=False)})
+            st.download_button("Unduh daftar anomali CSV", anomalies.to_csv(index=False).encode("utf-8-sig"),
+                               "anomali_gps.csv", "text/csv")
+            selected = edited[edited["Pilih"].fillna(False)]
+            if selected.empty:
+                st.info("Centang satu atau beberapa baris untuk menampilkan peta anomali.")
+            else:
+                show_master = st.checkbox("🟡 Titik Warkop/LKK seharusnya", value=True, key="gps_show_master")
+                show_spg = st.checkbox("🔵 Titik SPG saat transaksi", value=True, key="gps_show_spg")
+                show_supervisor = st.checkbox("🟠 Titik Supervisi saat check-in", value=True, key="gps_show_supervisor")
+                selected_keys = {(str(r["Warkop/LKK"]).strip().casefold(),
+                                  str(r["Kecamatan"]).strip().casefold(), _map_date_key(r["Tanggal"]))
+                                 for _, r in selected.iterrows()}
+                records = []
+                st.caption("Peta menampilkan semua titik SPG dan Supervisi pada Warkop dan tanggal terpilih, termasuk titik normal (≤100 m), selama koordinat tersedia.")
+                def add_records(frame, source, name_field, district_field, color):
+                    if frame.empty:
+                        return
+                    for _, r in frame.iterrows():
+                        key = (str(r.get(name_field, "")).strip().casefold(),
+                               str(r.get(district_field, "")).strip().casefold(), _map_date_key(r.get("Tanggal", "")))
+                        if key not in selected_keys:
+                            continue
+                        lat = _normalize_map_coordinate(r.get("Latitude"), "latitude")
+                        lon = _normalize_map_coordinate(r.get("Longitude"), "longitude")
+                        if math.isfinite(lat) and math.isfinite(lon):
+                            records.append({"Latitude": lat, "Longitude": lon, "Warna": color,
+                                            "Label": f"{source}: {r.get(name_field, '')}"})
+                if show_spg:
+                    add_records(df_filtered_map, "SPG", "Warkop_LKK", "Kecamatan", [36, 116, 219, 235])
+                if show_supervisor:
+                    add_records(df_supervisi_map, "Supervisi", "Warkop_LKK", "Kecamatan", [245, 134, 52, 235])
+                if show_master and not df_warkop_search.empty:
+                    for name, district, _ in selected_keys:
+                        candidates = df_warkop_search[
+                            (df_warkop_search["Nama"].astype(str).str.strip().str.casefold() == name) &
+                            (df_warkop_search["Sektor"].astype(str).str.strip().str.casefold() == district)]
+                        if len(candidates) != 1:
+                            continue
+                        r = candidates.iloc[0]
+                        lat = _normalize_map_coordinate(r.get("Latitude"), "latitude")
+                        lon = _normalize_map_coordinate(r.get("Longitude"), "longitude")
+                        if math.isfinite(lat) and math.isfinite(lon):
+                            records.append({"Latitude": lat, "Longitude": lon, "Warna": [255, 215, 0, 255],
+                                            "Label": f"Master Warkop/LKK: {r.get('Nama', '')}"})
+                if records:
+                    map_df = pd.DataFrame(records)
+                    st.pydeck_chart(pdk.Deck(
+                        map_style="road",
+                        initial_view_state=pdk.ViewState(latitude=float(map_df["Latitude"].mean()),
+                                                         longitude=float(map_df["Longitude"].mean()), zoom=12),
+                        layers=[pdk.Layer("ScatterplotLayer", data=records,
+                                          get_position=["Longitude", "Latitude"],
+                                          get_fill_color="Warna", get_line_color=[20, 30, 50, 255],
+                                          stroked=True, line_width_min_pixels=2,
+                                          get_radius=4, radius_units="pixels", radius_min_pixels=3,
+                                          radius_max_pixels=5, pickable=True)],
+                        tooltip={"text": "{Label}"}), use_container_width=True)
+                else:
+                    st.warning("Tidak ada koordinat valid untuk kombinasi titik yang dicentang.")
 
     st.markdown("---")
     if st.button("⬅️ Kembali ke Dashboard"):
@@ -7699,6 +7913,13 @@ def _compute_spg_date_range_leaderboard(
             selected_days = selected_days[
                 selected_days["SPG_Key"].isin(selected_spg_keys)
             ]
+        # Jadwal tanpa omset positif diabaikan dalam hitungan shift leaderboard.
+        if sales is not None and not sales.empty:
+            active = sales.loc[pd.to_numeric(sales["Jumlah_Bungkus"], errors="coerce").fillna(0) > 0,
+                               ["SPG_Key", "Tanggal"]].drop_duplicates()
+            selected_days = selected_days.merge(active, on=["SPG_Key", "Tanggal"], how="inner")
+        else:
+            selected_days = selected_days.iloc[0:0]
         if not selected_days.empty:
             weekly_shifts = (
                 selected_days.groupby(["Minggu_Akhir", "SPG_Key"], as_index=False)
@@ -7719,6 +7940,11 @@ def _compute_spg_date_range_leaderboard(
     ].copy()
     if selected_spg_keys is not None:
         period_sales = period_sales[period_sales["SPG_Key"].isin(selected_spg_keys)]
+    # Hari dihitung hanya jika total bungkus SPG pada hari tersebut positif.
+    if not period_sales.empty:
+        totals = period_sales.groupby(["SPG_Key", "Tanggal"], as_index=False)["Jumlah_Bungkus"].sum()
+        valid = totals.loc[totals["Jumlah_Bungkus"] > 0, ["SPG_Key", "Tanggal"]]
+        period_sales = period_sales.merge(valid, on=["SPG_Key", "Tanggal"], how="inner")
     if period_sales.empty:
         return pd.DataFrame(), weekly_shifts, pd.DataFrame()
 
@@ -7784,8 +8010,90 @@ def _compute_spg_date_range_leaderboard(
         .fillna(0)
     )
 
+    # Skor target 40, produktivitas 20, konsistensi 20, kualitas 20.
+    ratio = performance["Pencapaian_Target_Persen"].clip(lower=0).div(100).clip(upper=1)
+    performance["Poin_Target"] = (40 * ratio).round(2)
+    # Produktivitas murni = total bungkus / jumlah hari beromset positif.
+    # Pembanding = rata-rata bungkus/hari semua SPG beromset pada periode yang sama.
+    # Tidak memakai pencapaian target lagi; nilai maksimal 20.
+    performance["Bungkus_Per_Hari"] = (
+        pd.to_numeric(performance["Omset_Bungkus"], errors="coerce")
+        .div(pd.to_numeric(performance["Hari_Berjadwal"], errors="coerce").where(
+            pd.to_numeric(performance["Hari_Berjadwal"], errors="coerce") > 0
+        ))).fillna(0)
+    produktivitas_rata2 = float(performance.loc[
+        performance["Bungkus_Per_Hari"] > 0, "Bungkus_Per_Hari"
+    ].mean()) if (performance["Bungkus_Per_Hari"] > 0).any() else 0.0
+    performance["Poin_Produktivitas"] = (
+        20 * performance["Bungkus_Per_Hari"].div(produktivitas_rata2).clip(upper=1)
+        if produktivitas_rata2 > 0 else pd.Series(0.0, index=performance.index)
+    ).round(2)
+    actual_days = period_sales.groupby(["SPG_Key", "Tanggal"], as_index=False)["Jumlah_Bungkus"].sum()
+    day_scores = actual_days.merge(per_day[["SPG_Key", "Tanggal", "_Target_Value"]], on=["SPG_Key", "Tanggal"], how="left")
+    day_scores["_Lolos"] = ((day_scores["_Target_Value"] > 0) &
+        (day_scores["Jumlah_Bungkus"] >= 0.8 * day_scores["_Target_Value"]))
+    consistency = day_scores.groupby("SPG_Key")["_Lolos"].mean()
+    performance["Poin_Konsistensi"] = (20 * performance["SPG_Key"].map(consistency).fillna(0)).round(2)
+    # Validitas per transaksi: 10 poin data wajib (Range_Umur dan BUMO),
+    # 10 poin jarak GPS transaksi ke koordinat MASTER LKK yang tepat.
+    # Jika master hilang/ambigu atau koordinat tidak tersedia, GPS belum terverifikasi (0).
+    def _present(value):
+        return pd.notna(value) and str(value).strip().casefold() not in {
+            "", "nan", "none", "null", "-", "belum diisi", "tidak ada", "n/a"
+        }
+
+    def _coordinate(value, limit):
+        try:
+            v = float(str(value).strip().replace(",", "."))
+            return v if math.isfinite(v) and -limit <= v <= limit else None
+        except (TypeError, ValueError):
+            return None
+
+    def _haversine_m(lat1, lon1, lat2, lon2):
+        r1, r2 = math.radians(lat1), math.radians(lat2)
+        dr = r2 - r1
+        dl = math.radians(lon2 - lon1)
+        a = math.sin(dr / 2) ** 2 + math.cos(r1) * math.cos(r2) * math.sin(dl / 2) ** 2
+        return 6371000.0 * 2 * math.asin(min(1.0, math.sqrt(a)))
+
+    def _key(value):
+        return " ".join(str(value).strip().casefold().split()) if _present(value) else ""
+
+    master = load_master_lokasi_excel()
+    master_lookup = {}
+    if not master.empty and {"Nama Warkop / LKK", "Kecamatan", "Latitude", "Longitude"}.issubset(master.columns):
+        for _, m in master.iterrows():
+            lat_m = _coordinate(m.get("Latitude"), 90)
+            lon_m = _coordinate(m.get("Longitude"), 180)
+            if lat_m is None or lon_m is None or (lat_m == 0 and lon_m == 0):
+                continue
+            k = (_key(m.get("Nama Warkop / LKK")), _key(m.get("Kecamatan")))
+            if all(k):
+                master_lookup.setdefault(k, set()).add((lat_m, lon_m))
+
+    quality_values = []
+    for _, tx in period_sales.iterrows():
+        age = tx.get("Range_Umur", tx.get("Usia"))
+        bumo = tx.get("Rokok_Asal_BUMO")
+        required_score = 5.0 * _present(age) + 5.0 * _present(bumo)
+        gps_score = 0.0
+        tx_lat = _coordinate(tx.get("Latitude"), 90)
+        tx_lon = _coordinate(tx.get("Longitude"), 180)
+        k = (_key(tx.get("Warkop_LKK")), _key(tx.get("Kecamatan")))
+        coords = master_lookup.get(k, set())
+        if (tx_lat is not None and tx_lon is not None and
+                (tx_lat != 0 or tx_lon != 0) and len(coords) == 1):
+            lat_m, lon_m = next(iter(coords))
+            distance = _haversine_m(tx_lat, tx_lon, lat_m, lon_m)
+            # <=100m penuh; 100-200m turun linear; >200m nol.
+            gps_score = 10.0 if distance <= 100 else max(0.0, 10.0 * (200.0 - distance) / 100.0)
+        quality_values.append(required_score + gps_score)
+    quality = pd.Series(quality_values, index=period_sales.index, dtype=float)
+    quality_spg = pd.DataFrame({"SPG_Key": period_sales["SPG_Key"], "quality": quality}).groupby("SPG_Key")["quality"].mean()
+    performance["Poin_Validitas"] = performance["SPG_Key"].map(quality_spg).fillna(0).round(2)
+    performance["Skor_Total"] = performance[["Poin_Target", "Poin_Produktivitas", "Poin_Konsistensi", "Poin_Validitas"]].sum(axis=1).round(2)
     ranking = performance.sort_values(
-        ["Pencapaian_Target_Persen", "Omset_Bungkus", "Konsumen_Beli", "Nama_SPG"],
+        ["Skor_Total", "Pencapaian_Target_Persen", "Omset_Bungkus", "Nama_SPG"],
         ascending=[False, False, False, True],
     ).reset_index(drop=True)
     ranking.insert(0, "Peringkat", range(1, len(ranking) + 1))
@@ -8160,14 +8468,57 @@ def _build_spg_podium_entries(ranking, photos: dict | None = None) -> list[dict]
 
 
 def _qualify_spgs_by_shift_average(ranking: pd.DataFrame) -> tuple[pd.DataFrame, float]:
-    if ranking is None or ranking.empty or "Hari_Berjadwal" not in ranking.columns:
+    """Podium: hari beromset harus > rata-rata seluruh SPG dengan omset positif."""
+    if ranking is None or ranking.empty:
         return pd.DataFrame() if ranking is None else ranking.copy(), 0.0
-    shifts = pd.to_numeric(ranking["Hari_Berjadwal"], errors="coerce").fillna(0)
-    average_shifts = float(shifts.mean()) if not shifts.empty else 0.0
-    qualified = ranking.loc[shifts > average_shifts].copy().reset_index(drop=True)
-    if not qualified.empty:
-        qualified["Peringkat"] = range(1, len(qualified) + 1)
-    return qualified, average_shifts
+    positive = ranking.loc[pd.to_numeric(ranking["Omset_Bungkus"], errors="coerce").fillna(0) > 0].copy()
+    if positive.empty:
+        return positive, 0.0
+    days = pd.to_numeric(positive["Hari_Berjadwal"], errors="coerce").fillna(0)
+    avg = float(days.mean())
+    result = positive.loc[days > avg].copy().reset_index(drop=True)
+    result["Peringkat"] = range(1, len(result) + 1)
+    return result, avg
+
+
+def _spg_score_text(value):
+    """Format display only; ranking keeps full-precision scores."""
+    try:
+        number = float(value)
+        return f"{number:.2f}".replace(".", ",") if pd.notna(number) else "-"
+    except (TypeError, ValueError):
+        return "-"
+
+
+def _render_all_spg_score_cards(full_ranking, podium_ranking):
+    """Hidden by default, all evaluated SPGs including non-podium-eligible."""
+    if full_ranking.empty:
+        return
+    st.markdown("### 🏅 Detail Poin Seluruh SPG")
+    with st.expander("👁️ View / Unview Kartu Penilaian Seluruh SPG", expanded=False):
+        st.caption("Setiap kartu menampilkan bobot maksimal dan poin aktual. Syarat podium: hari beromset di atas rata-rata seluruh SPG beromset.")
+        eligible = set(podium_ranking["SPG_Key"].astype(str)) if not podium_ranking.empty else set()
+        count = len(full_ranking)
+        page_size = 12
+        pages = (count + page_size - 1) // page_size
+        page = st.selectbox("Halaman kartu SPG", range(1, pages + 1), format_func=lambda x: f"Halaman {x} dari {pages}", key="spg_score_card_page") if pages > 1 else 1
+        subset = full_ranking.iloc[(page - 1) * page_size:page * page_size]
+        for offset in range(0, len(subset), 3):
+            columns = st.columns(3)
+            for col, (_, row) in zip(columns, subset.iloc[offset:offset + 3].iterrows()):
+                name = escape(str(row.get("Nama_SPG", "-")))
+                allowed = str(row.get("SPG_Key", "")) in eligible
+                status = "✅ Memenuhi syarat podium" if allowed else "ℹ️ Belum memenuhi syarat podium"
+                items = [("Target", "Poin_Target", 40), ("Produktivitas", "Poin_Produktivitas", 20),
+                         ("Konsistensi", "Poin_Konsistensi", 20), ("Validitas", "Poin_Validitas", 20)]
+                lines = "".join(f"<div style='display:flex;justify-content:space-between;padding:5px 0;border-bottom:1px solid #e5e7eb'><span>{label} / {maximum}</span><b>{_spg_score_text(row.get(key))}</b></div>" for label, key, maximum in items)
+                html = ("<div style='border:1px solid #d0d5dd;border-radius:16px;padding:16px;background:#fff;margin:6px 0 14px'>"
+                        f"<div style='font-size:1.1rem;font-weight:750;color:#172033'>{name}</div>"
+                        f"<div style='color:#667085;font-size:.82rem;margin:4px 0'>{status}</div>"
+                        f"<div style='font-size:1.4rem;font-weight:800;color:#175cd3;margin:10px 0'>Skor {_spg_score_text(row.get('Skor_Total'))} / 100</div>"
+                        f"{lines}</div>")
+                with col:
+                    st.markdown(html, unsafe_allow_html=True)
 
 
 def _render_spg_leaderboard_podium(ranking):
@@ -8239,20 +8590,11 @@ def _render_spg_leaderboard_podium(ranking):
     ):
         entry = ranking.iloc[position]
         name = escape(podium_entry["name"])
-        metrics = [
-            (
-                "Pencapaian",
-                f"{format_indonesian_number(entry['Pencapaian_Target_Persen'])}%",
-            ),
-            (
-                "Total Omset",
-                f"Rp {format_indonesian_number(entry['Omset_Rp'])}",
-            ),
-            (
-                "Total Konsumen Beli",
-                format_indonesian_number(entry["Konsumen_Beli"]),
-            ),
-        ]
+        metrics = [("Skor Total (maks. 100)", _spg_score_text(entry.get("Skor_Total"))),
+                   ("Poin Target (maks. 40)", _spg_score_text(entry.get("Poin_Target"))),
+                   ("Poin Produktivitas (maks. 20)", _spg_score_text(entry.get("Poin_Produktivitas"))),
+                   ("Poin Konsistensi (maks. 20)", _spg_score_text(entry.get("Poin_Konsistensi"))),
+                   ("Poin Validitas (maks. 20)", _spg_score_text(entry.get("Poin_Validitas")))]
         metric_markup = "".join(
             "<div class='spg-podium-metric'>"
             f"<span>{label}</span><strong>{value}</strong></div>"
@@ -8454,10 +8796,10 @@ def render_admin_spg_leaderboard():
     else:
         weekly_shifts = all_weekly_shifts
     st.caption(
-        "Peringkat dan podium hanya memuat SPG dengan hari berjadwal lebih "
-        f"banyak dari rata-rata seluruh SPG pada periode ini "
-        f"({average_shift_days:.2f} hari). Peringkat ditentukan dari pencapaian "
-        "target, kemudian bungkus, konsumen, dan nama SPG."
+        "Podium peringkat 1-3 hanya untuk SPG dengan hari beromset DI ATAS "
+        f"rata-rata seluruh SPG beromset ({average_shift_days:.2f} hari). "
+        "Jadwal tanpa omset diabaikan. Bobot: target 40%, produktivitas 20%, "
+        "konsistensi 20%, validitas laporan 20%."
     )
 
     if ranking.empty:
@@ -8465,9 +8807,7 @@ def render_admin_spg_leaderboard():
             st.info("Belum ada data untuk hari ini.")
         else:
             st.info(
-                "Belum ada SPG yang memenuhi syarat jumlah shift pada rentang "
-                "tanggal ini. SPG harus memiliki hari berjadwal di atas rata-rata "
-                "seluruh SPG; jadwal mendatang tidak dihitung."
+                "Belum ada SPG dengan hari beromset di atas rata-rata seluruh SPG pada periode ini."
             )
     else:
         st.markdown("### 🏆 Peringkat SPG")
@@ -8546,6 +8886,11 @@ def render_admin_spg_leaderboard():
             [
                 "Peringkat",
                 "Nama_SPG",
+                "Skor_Total",
+                "Poin_Target",
+                "Poin_Produktivitas",
+                "Poin_Konsistensi",
+                "Poin_Validitas",
                 "Omset_Bungkus",
                 "Target_Pencapaian",
                 "Selisih_Target",
@@ -8558,6 +8903,11 @@ def render_admin_spg_leaderboard():
         ].rename(
             columns={
                 "Nama_SPG": "Nama SPG",
+                "Skor_Total": "Skor Total",
+                "Poin_Target": "Poin Target",
+                "Poin_Produktivitas": "Poin Produktivitas",
+                "Poin_Konsistensi": "Poin Konsistensi",
+                "Poin_Validitas": "Poin Validitas",
                 "Selisih_Target": "Selisih Target",
                 "Rata2_Bungkus_Per_Hari": "Rata2 Bungkus / Hari",
                 "Omset_Bungkus": "Total Bungkus",
@@ -8568,6 +8918,14 @@ def render_admin_spg_leaderboard():
                 "Pencapaian_Target_Persen": "Pencapaian",
             }
         )
+        # Hanya format tabel: nilai asli tetap dipakai untuk sorting/podium.
+        for score_column in (
+            "Skor Total", "Poin Target", "Poin Produktivitas",
+            "Poin Konsistensi", "Poin Validitas",
+        ):
+            complete_ranking[score_column] = pd.to_numeric(
+                complete_ranking[score_column], errors="coerce"
+            ).map(lambda value: f"{value:.2f}".replace(".", ",") if pd.notna(value) else "-")
         complete_ranking["Pencapaian"] = complete_ranking["Pencapaian"].apply(
             lambda value: f"{format_indonesian_number(value)}%"
         )
@@ -8590,6 +8948,8 @@ def render_admin_spg_leaderboard():
             width="stretch",
             hide_index=True,
         )
+
+    _render_all_spg_score_cards(full_ranking, ranking)
 
     if isinstance(detail_harian, pd.DataFrame) and not detail_harian.empty:
         if selected_spg_keys is not None:
@@ -9058,6 +9418,98 @@ def render_admin_spgs():
 # ADMIN: EDITOR SQL SUPABASE
 # ====================================================
 # Source: pages/admin/sql_editor.py
+
+def _normalize_uuid_value(value):
+    if value is None or (isinstance(value, float) and pd.isna(value)):
+        return value
+
+    if isinstance(value, uuid.UUID):
+        return str(value)
+
+    if isinstance(value, (bytes, bytearray)) and len(value) == 16:
+        return str(uuid.UUID(bytes=bytes(value)))
+
+    obj = None
+    if isinstance(value, dict):
+        obj = value
+    elif isinstance(value, str):
+        current = value.strip()
+        # Coba decode hingga 2 lapis untuk menangani JSON string yang ter-encode ganda
+        for _ in range(2):
+            if not isinstance(current, str):
+                break
+            s = current.strip()
+            if s.startswith("{") and s.endswith("}"):
+                try:
+                    parsed = json.loads(s)
+                    current = parsed
+                except json.JSONDecodeError:
+                    break
+            else:
+                break
+        if isinstance(current, dict):
+            obj = current
+
+    if isinstance(obj, dict) and len(obj) == 16 and all(str(i) in obj for i in range(16)):
+        try:
+            raw_bytes = bytes(int(obj[str(i)]) for i in range(16))
+            return str(uuid.UUID(bytes=raw_bytes))
+        except (ValueError, TypeError):
+            return value
+
+    return value
+
+
+def _normalize_uuid_dataframe(df: pd.DataFrame) -> pd.DataFrame:
+    normalized = df.copy()
+    for col in normalized.columns:
+        normalized[col] = normalized[col].map(_normalize_uuid_value)
+    return normalized
+
+
+def _build_lkk_date_sql(nama_lkk, tanggal):
+    """Susun query pencarian app_entries berdasarkan nama LKK/Warkop dan tanggal."""
+    nama = (nama_lkk or "").strip()
+    lines = [
+        "SELECT id, entry_type, created_at, data",
+        "FROM public.app_entries",
+        f"WHERE created_at::date = DATE '{tanggal.isoformat()}'",
+    ]
+    if nama:
+        # Escape agar aman di literal SQL; % dan _ diperlakukan sebagai teks biasa.
+        pola = (
+            nama.replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+            .replace("'", "''")
+        )
+        lines.append(f" AND data->>'Warkop_LKK' ILIKE '{pola}'")
+    lines += ["ORDER BY created_at DESC, id DESC", "LIMIT 100;"]
+    return "\n".join(lines)
+
+
+def _master_lkk_options():
+    """Daftar nama LKK/Warkop unik dari master data, untuk quick search."""
+    try:
+        df = load_master_lokasi_excel()
+    except Exception:
+        return []
+    if "Nama Warkop / LKK" not in df.columns:
+        return []
+    names = df["Nama Warkop / LKK"].astype(str).str.strip()
+    return sorted({n for n in names if n}, key=str.casefold)
+
+
+def _sync_sql_from_lkk_filter():
+    tanggal = st.session_state.get("supabase_sql_filter_date")
+    if not tanggal:
+        return
+    st.session_state["supabase_sql_query"] = _build_lkk_date_sql(
+        st.session_state.get("supabase_sql_filter_lkk", ""),
+        tanggal,
+    )
+
+
 def render_admin_sql_editor():
     st.markdown("## 🛠️ SQL Editor Supabase")
     st.caption("Jalankan query PostgreSQL langsung ke database Supabase.")
@@ -9074,6 +9526,29 @@ def render_admin_sql_editor():
         get_supabase_database_url()
     except RuntimeError as exc:
         st.error(str(exc))
+
+    st.markdown("#### 🔎 Cari data berdasarkan LKK/Warkop & tanggal")
+    col_lkk, col_tgl = st.columns([3, 2])
+    with col_lkk:
+        st.selectbox(
+            "Nama LKK/Warkop (ketik untuk mencari)",
+            options=_master_lkk_options(),
+            index=None,
+            placeholder="Ketik nama LKK/Warkop...",
+            key="supabase_sql_filter_lkk",
+            help="Daftar diambil dari Master Data LKK/Warkop. Kosongkan untuk semua LKK pada tanggal tersebut.",
+            on_change=_sync_sql_from_lkk_filter,
+        )
+    with col_tgl:
+        st.date_input(
+            "Tanggal",
+            value=datetime.now(WIB_TIMEZONE).date(),
+            key="supabase_sql_filter_date",
+            format="YYYY-MM-DD",
+            on_change=_sync_sql_from_lkk_filter,
+        )
+    if "supabase_sql_query" not in st.session_state:
+        _sync_sql_from_lkk_filter()
 
     uploaded_sql = st.file_uploader(
         "Unggah skrip SQL untuk dimuat ke editor",
@@ -9115,6 +9590,7 @@ def render_admin_sql_editor():
         st.markdown(f"#### Hasil statement {index}")
         if result["columns"]:
             result_frame = pd.DataFrame(result["rows"], columns=result["columns"])
+            result_frame = _normalize_uuid_dataframe(result_frame)  # <-- ditaruh di sini
             st.dataframe(result_frame, width="stretch")
             st.download_button(
                 "⬇️ Unduh hasil sebagai CSV",
@@ -9125,6 +9601,19 @@ def render_admin_sql_editor():
             )
             if result["truncated"]:
                 st.warning("Hasil dibatasi hingga 1.000 baris.")
+            with st.expander("✏️ Edit & upload hasil ini ke aplikasi (tanpa unduh CSV)"):
+                render_import_supabase_frame(
+                    result_frame,
+                    key_prefix=f"sql_import_{index}",
+                    truncated=bool(result["truncated"]),
+                    sales_path=DB_FILE,
+                    sales_columns=EXPECTED_COLUMNS,
+                    supervisi_path=DB_SUPERVISI_KONTAK_FILE,
+                    supervisi_columns=EXPECTED_SUPERVISI_COLUMNS,
+                    import_atomic=import_transactions_atomic,
+                    replace_atomic=replace_transactions_atomic,
+                    parse_waktu=_parse_waktu_datetime,
+                )
         else:
             st.success(f"Berhasil dijalankan. Baris terdampak: {result['rowcount']}.")
 
@@ -9981,7 +10470,7 @@ def get_visit_count_warkop_in_week(
 
 def _sync_new_entry_to_supabase(entry_type, data, warning_key):
     try:
-        enqueue_supabase_entry(entry_type, data)
+        flush_transaction_journal()
         flush_supabase_entry_queue()
         pending_count = pending_supabase_entry_count()
         if pending_count:
@@ -10030,25 +10519,58 @@ def _apply_historical_price(frame: pd.DataFrame) -> pd.DataFrame:
     return frame
 
 
-def append_spg_transaction_atomic(data: dict, db_path=None) -> None:
-    """Serialize read-modify-write for SPG transactions across local processes."""
-    path = db_path or DB_FILE
-    if not isinstance(data, dict):
-        raise ValueError("Transaksi SPG harus berupa dictionary.")
-    data = _snapshot_harga_transaksi(data)
-    with _supabase_queue_guard(path):
-        if os.path.exists(path):
-            existing = pd.read_csv(path)
-        else:
-            existing = pd.DataFrame(columns=EXPECTED_COLUMNS)
-        for col in EXPECTED_COLUMNS:
-            if col not in existing.columns:
-                existing[col] = pd.NA if col in SNAPSHOT_COLUMNS else "-"
-        incoming = pd.DataFrame([data]).reindex(columns=EXPECTED_COLUMNS)
-        updated = pd.concat([existing[EXPECTED_COLUMNS], incoming], ignore_index=True)
-        write_dataframe_atomic(updated, path)
+def _transaction_journal():
+    from ayu_transaction_integrity import TransactionJournal
+    return TransactionJournal()
+
+
+def _materialize_transaction(entry_type, data, path=None):
+    target = path or (DB_FILE if entry_type == "spg_sale" else DB_SUPERVISI_KONTAK_FILE)
+    columns = EXPECTED_COLUMNS if entry_type == "spg_sale" else EXPECTED_SUPERVISI_COLUMNS
+    with _supabase_queue_guard(target):
+        existing = pd.read_csv(target, dtype=str, keep_default_na=False) if os.path.exists(target) else pd.DataFrame(columns=columns)
+        for column in columns:
+            if column not in existing.columns:
+                existing[column] = ""
+        if str(data["Transaction_ID"]) not in set(existing["Transaction_ID"].astype(str)):
+            incoming = pd.DataFrame([data]).reindex(columns=columns)
+            existing = pd.concat([existing.reindex(columns=columns), incoming], ignore_index=True)
+            write_dataframe_atomic(existing, target)
     st.cache_data.clear()
 
+
+def recover_transaction_journal():
+    journal = _transaction_journal()
+    for record_id, entry_type, data in journal.pending_local():
+        _materialize_transaction(entry_type, data)
+        journal.mark_local(record_id)
+    return journal
+
+
+def flush_transaction_journal():
+    journal = recover_transaction_journal()
+    count = 0
+    for record_id, entry_type, data in journal.pending_remote():
+        entry = {"id": record_id, "record_id": record_id,
+                 "entry_type": entry_type, "operation": "insert", "data": data}
+        _post_supabase_entry(entry)
+        journal.mark_remote(record_id)
+        count += 1
+    return count
+
+
+def _save_new_transaction(entry_type, data, path=None):
+    journal = _transaction_journal()
+    record = journal.stage(entry_type, data)
+    _materialize_transaction(entry_type, record, path)
+    journal.mark_local(record["Transaction_ID"])
+    return record
+
+
+def append_spg_transaction_atomic(data: dict, db_path=None) -> dict:
+    if not isinstance(data, dict):
+        raise ValueError("Transaksi SPG harus berupa dictionary.")
+    return _save_new_transaction("spg_sale", _snapshot_harga_transaksi(data), db_path)
 
 def import_transactions_atomic(incoming, mode, path, columns, dedupe_columns):
     """Read, merge and write while holding the same lock as live appends."""
@@ -10078,22 +10600,47 @@ def import_transactions_atomic(incoming, mode, path, columns, dedupe_columns):
     return final
 
 
-def append_supervisi_transaction_atomic(data: dict, db_path=None) -> None:
-    """Append supervisor contact report under the same file lock."""
-    path = db_path or DB_SUPERVISI_KONTAK_FILE
+def replace_transactions_atomic(incoming, path, columns, find_positions):
+    """Hapus baris lama yang cocok lalu tambahkan baris baru dalam satu operasi terkunci.
+
+    `find_positions(existing_raw, incoming)` dijalankan di dalam lock sehingga hasilnya
+    selalu berdasarkan isi file terbaru. Backup CSV dibuat sebelum menulis.
+    """
+    if not isinstance(incoming, pd.DataFrame):
+        raise ValueError("Data pengganti harus berupa DataFrame")
+    with _supabase_queue_guard(path):
+        if os.path.exists(path):
+            existing = pd.read_csv(path)
+            existing_raw = pd.read_csv(path, dtype=str, keep_default_na=False)
+            if len(existing) != len(existing_raw):
+                raise RuntimeError("Isi file berubah saat dibaca; ulangi penyimpanan.")
+        else:
+            existing = pd.DataFrame(columns=columns)
+            existing_raw = pd.DataFrame(columns=columns)
+        positions = set(find_positions(existing_raw, incoming))
+        keep_mask = [pos not in positions for pos in range(len(existing))]
+        kept = existing.reindex(columns=columns)[keep_mask]
+        final = pd.concat([kept, incoming.reindex(columns=columns)], ignore_index=True)
+        if os.path.exists(path):
+            import shutil
+            import datetime as _dt
+            backup_path = (path + ".pre_import_" +
+                           _dt.datetime.now().strftime("%Y%m%d_%H%M%S_%f") +
+                           "_" + uuid.uuid4().hex[:8] + ".bak")
+            shutil.copy2(path, backup_path)
+        write_dataframe_atomic(final, path)
+    st.cache_data.clear()
+    return len(positions)
+
+
+def append_supervisi_transaction_atomic(data: dict, db_path=None) -> dict:
     if not isinstance(data, dict):
         raise ValueError("Laporan Supervisi harus berupa dictionary.")
-    with _supabase_queue_guard(path):
-        existing = pd.read_csv(path) if os.path.exists(path) else pd.DataFrame(columns=EXPECTED_SUPERVISI_COLUMNS)
-        incoming = pd.DataFrame([data]).reindex(columns=EXPECTED_SUPERVISI_COLUMNS)
-        updated = pd.concat([existing.reindex(columns=EXPECTED_SUPERVISI_COLUMNS), incoming], ignore_index=True)
-        write_dataframe_atomic(updated, path)
-    st.cache_data.clear()
-
+    return _save_new_transaction("supervisor_report", data, db_path)
 
 def _save_spg_consumer_report(data: dict, form_nonce: int) -> None:
     data = _snapshot_harga_transaksi(data)
-    append_spg_transaction_atomic(data)
+    data = append_spg_transaction_atomic(data)
     _sync_new_entry_to_supabase("spg_sale", data, "spg_sync_warning")
 
     st.session_state["draft_konsumen"] = ""
@@ -10355,6 +10902,7 @@ def render_google_sheet_backup_controls():
             if st.button("🔁 Coba sinkronkan entry tertunda", key="retry_supabase_entries"):
                 try:
                     with st.spinner("Menyinkronkan entry tertunda ke Supabase..."):
+                        flush_transaction_journal()
                         flush_supabase_entry_queue()
                         remaining_entries = pending_supabase_entry_count()
                     if remaining_entries:
@@ -11650,6 +12198,7 @@ def run_app():
 def _run_app_body():
     # Terapkan tema dan jalankan pemulihan data saat aplikasi mulai.
     render_global_styles()
+    _schedule_entry.recover_schedule_pair()
     restore_status = auto_restore_from_supabase_on_startup()
     try:
         _schedule_entry.freeze_past_schedule_details()
@@ -13501,7 +14050,26 @@ def _run_app_body():
 
 def render_admin_upload_data():
     st.markdown("## 📤 Upload Data Penjualan & Supervisi")
-    sales_tab, supervisi_tab = st.tabs(["📊 Penjualan", "🧾 Supervisi"])
+    rekap_tab, supabase_tab, sales_tab, supervisi_tab = st.tabs(
+        [
+            "📦 Rekap Lengkap (Excel)",
+            "☁️ Upload CSV from Supabase",
+            "📊 Penjualan",
+            "🧾 Supervisi",
+        ]
+    )
+    import_kwargs = dict(
+        sales_path=DB_FILE,
+        sales_columns=EXPECTED_COLUMNS,
+        supervisi_path=DB_SUPERVISI_KONTAK_FILE,
+        supervisi_columns=EXPECTED_SUPERVISI_COLUMNS,
+        import_atomic=import_transactions_atomic,
+        parse_waktu=_parse_waktu_datetime,
+    )
+    with rekap_tab:
+        render_import_rekap_excel(**import_kwargs)
+    with supabase_tab:
+        render_import_supabase_csv_with_mode(**import_kwargs)
     with sales_tab:
         render_admin_upload_sales()
     with supervisi_tab:

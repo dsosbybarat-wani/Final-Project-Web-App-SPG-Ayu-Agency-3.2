@@ -7391,5 +7391,68 @@
       "supervisi": "Naufal"
     },
     "changed_at": "2026-12-15T01:12:05+00:00"
+  },
+  {
+    "id": "4e18b9a901714be89c2b1f6993d990b8",
+    "actor": "Admin",
+    "after": {
+      "kota": "Surabaya",
+      "team": "Team Super AA 2",
+      "spg_1": "Aci",
+      "spg_2": "Aci",
+      "brands": [
+        "D.Super 12",
+        "D.Super Kretek 12"
+      ],
+      "tanggal": "2026-12-20",
+      "vehicle": "L 1233 BBO - AVANZA HITAM",
+      "kecamatan": "Asem Rowo",
+      "supervisi": "Tajudin"
+    },
+    "action": "added",
+    "before": null,
+    "changed_at": "2026-12-20T01:14:44+00:00"
+  },
+  {
+    "id": "f9aa935705d04a21a77a68b7356aa2ad",
+    "changed_at": "2026-12-20T03:48:16+00:00",
+    "actor": "Admin",
+    "action": "removed",
+    "before": {
+      "tanggal": "2026-12-20",
+      "kota": "Surabaya",
+      "kecamatan": "Asem Rowo",
+      "team": "Team Super AA 2",
+      "spg_1": "Aci",
+      "spg_2": "Aci",
+      "supervisi": "Tajudin",
+      "vehicle": "L 1233 BBO - AVANZA HITAM",
+      "brands": [
+        "D.Super 12",
+        "D.Super Kretek 12"
+      ]
+    },
+    "after": null
+  },
+  {
+    "id": "edba7928d3de4e85ae70f5166c56acf5",
+    "changed_at": "2026-12-21T02:46:25+00:00",
+    "actor": "Admin",
+    "action": "added",
+    "before": null,
+    "after": {
+      "tanggal": "2026-12-21",
+      "kota": "Gresik",
+      "kecamatan": "Benjeng",
+      "team": "Team Super AA 2",
+      "spg_1": "Aci",
+      "spg_2": "Adel",
+      "supervisi": "Alfi",
+      "vehicle": "L 1233 BBO - AVANZA HITAM",
+      "brands": [
+        "D.Super 12",
+        "D.Super Kretek 12"
+      ]
+    }
   }
 ]

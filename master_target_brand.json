@@ -1,8 +1,8 @@
 {
   "LA Ice 16": {
-    "group": "LA_Family",
-    "target_spg": 40,
-    "target_team": 80
+    "group": "LA_Bold_Combined",
+    "target_spg": 50,
+    "target_team": 100
   },
   "D.Super 12": {
     "group": "D_Super",
@@ -10,14 +10,14 @@
     "target_team": 80
   },
   "LA Bold 16": {
-    "group": "Bold_Family",
-    "target_spg": 40,
-    "target_team": 80
+    "group": "LA_Bold_Combined",
+    "target_spg": 50,
+    "target_team": 100
   },
   "LA Bold 20": {
-    "group": "Bold_Family",
-    "target_spg": 40,
-    "target_team": 80
+    "group": "LA_Bold_Combined",
+    "target_spg": 50,
+    "target_team": 100
   },
   "D.76 Apel 12": {
     "group": "D_76_Apel",
@@ -67,14 +67,14 @@
     "target_team": 80
   },
   "LA Ice Mangoboost 16": {
-    "group": "LA_Family",
-    "target_spg": 40,
-    "target_team": 80
+    "group": "LA_Bold_Combined",
+    "target_spg": 50,
+    "target_team": 100
   },
   "LA Ice Purple Boost 16": {
-    "group": "LA_Family",
-    "target_spg": 40,
-    "target_team": 80
+    "group": "LA_Bold_Combined",
+    "target_spg": 50,
+    "target_team": 100
   },
   "Forte Hokkaido Melon 20": {
     "group": "Forte",
