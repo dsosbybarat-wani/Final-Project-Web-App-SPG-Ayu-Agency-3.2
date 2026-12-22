@@ -5470,6 +5470,9 @@ def _lkk_render_corrected_download():
 
 def render_admin_lkk_followup():
     """Validasi laporan Supervisi dan titik operasional sementara."""
+    with st.expander("🆕 Pengajuan LKK/Warkop baru", expanded=True):
+        render_admin_lkk_validation()
+
     with st.expander("📍 Validasi koordinat master (laporan Supervisi)", expanded=False):
         render_admin_lkk_mismatch()
 
@@ -12993,12 +12996,12 @@ def _run_app_body():
                 manual_lkk_nama = st.text_input(
                     "Nama Warkop / LKK Baru",
                     placeholder="Contoh: Warkop Barokah Jaya",
-                    key="sup_manual_lkk_nama",
+                    key="sup_manual_lkk_nama", max_chars=80,
                 ).strip()
                 manual_lkk_alamat = st.text_input(
                     "Alamat Warkop / LKK Baru",
                     placeholder="Contoh: Jl. Ngagel Tirto No. 10",
-                    key="sup_manual_lkk_alamat",
+                    key="sup_manual_lkk_alamat", max_chars=150,
                 ).strip()
                 manual_lkk_status = st.radio(
                     "Status Kunjungan LKK Baru",
@@ -13086,6 +13089,28 @@ def _run_app_body():
                         f"{nearby_names}. Pastikan lokasi ini bukan warkop/LKK yang sama "
                         "sebelum melanjutkan."
                     )
+                if st.button("📨 Ajukan Penambahan LKK/Warkop Baru", key="btn_ajukan_lkk_baru",
+                             width="stretch"):
+                    if not manual_lkk_nama or not manual_lkk_alamat:
+                        st.error("Nama dan alamat wajib diisi.")
+                    elif not gps_available or manual_lkk_polygon_result is not True:
+                        st.error("GPS harus aktif dan berada di dalam poligon kecamatan.")
+                    elif not akurasi_meter or akurasi_meter > 100:
+                        st.error("Akurasi GPS harus 100 m atau lebih baik. Coba di area terbuka.")
+                    elif exact_lkk_duplicate:
+                        st.error("Titik ini sudah ada di master.")
+                    else:
+                        try:
+                            _lkk_save_pending(
+                                st.session_state["kota_kab"], kecamatan_pilihan, manual_lkk_nama,
+                                st.session_state["user_spg"],
+                                st.session_state.get("nama_supervisi_aktif", ""),
+                                user_lat, user_lon, akurasi_meter,
+                                alamat=manual_lkk_alamat, status_kunjungan=manual_lkk_status)
+                        except Exception as exc:
+                            st.error(str(exc))
+                        else:
+                            st.success("✅ Pengajuan terkirim ke Admin, menunggu pengecekan.")
             else:
                 status_warkop_terpilih = get_warkop_visit_status(
                     st.session_state["kota_kab"], kecamatan_pilihan, nama_warkop_manual, status_map_sup
@@ -13222,7 +13247,8 @@ def _run_app_body():
                                     st.session_state["kota_kab"], kecamatan_pilihan,
                                     manual_lkk_nama, st.session_state["user_spg"],
                                     st.session_state.get("nama_supervisi_aktif", ""),
-                                    user_lat, user_lon, akurasi_meter)
+                                    user_lat, user_lon, akurasi_meter,
+                                    alamat=manual_lkk_alamat, status_kunjungan=manual_lkk_status)
                             except Exception as _lkk_exc:
                                 st.error(str(_lkk_exc))
                                 st.stop()
@@ -15004,13 +15030,20 @@ def _lkk_supervisor_authorized():
                 st.session_state.get("user_spg"))
 
 
-def _lkk_save_pending(kota, kecamatan, nama, team, supervisor, latitude, longitude, accuracy):
+def _lkk_save_pending(kota, kecamatan, nama, team, supervisor, latitude, longitude, accuracy,
+                      alamat="", status_kunjungan=""):
     if not _lkk_supervisor_authorized():
         raise PermissionError("Sesi Supervisi tidak valid")
     import uuid
     lat, lon = float(latitude), float(longitude)
     if not (-90 <= lat <= 90 and -180 <= lon <= 180):
         raise ValueError("Koordinat tidak valid")
+    target = _lkk_master_key(kota, kecamatan, nama)
+    for old in _lkk_validation_request("lkk_validation_reports", params={
+            "select": "lkk_id,lkk_name,kota,kecamatan", "issue_type": "eq.NEW_LKK",
+            "status": "in.(PENDING,IN_REVIEW,NEED_EVIDENCE)", "limit": "1000"}):
+        if _lkk_master_key(old["kota"], old["kecamatan"], old["lkk_name"]) == target:
+            return old["lkk_id"]  # sudah diajukan, pakai pengajuan yang ada
     lkk_id = str(uuid.uuid4())  # identitas permanen untuk LKK baru
     row = {"lkk_id": lkk_id, "lkk_name": str(nama), "kecamatan": str(kecamatan),
            "kota": str(kota), "team_name": str(team), "supervisor_name": str(supervisor),
@@ -15025,7 +15058,9 @@ def _lkk_save_pending(kota, kecamatan, nama, team, supervisor, latitude, longitu
               "team_name": str(team), "supervisor_name": str(supervisor),
               "gps_latitude": lat, "gps_longitude": lon,
               "gps_accuracy_m": row["gps_accuracy_m"],
-              "issue_type": "NEW_LKK", "status": "PENDING"}
+              "issue_type": "NEW_LKK", "status": "PENDING",
+              "supervisor_note": _lkk_pack_note(
+                  f"Pengajuan LKK baru. Status: {status_kunjungan}", str(nama), str(alamat))}
     try:
         _lkk_validation_request("lkk_validation_reports", "POST", report)
     except Exception:
@@ -15133,7 +15168,8 @@ def _lkk_apply_approved_master(report, admin):
     if old_lat is not None and abs(old_lat-lat)<1e-8 and abs(old_lon-lon)<1e-8:
         ok = True
     elif old_lat is None:
-        ok = append_new_lkk_to_master(kota, kec, name, "-", lat, lon)
+        alamat = _lkk_unpack_note(report.get("supervisor_note"))[2] or "-"
+        ok = append_new_lkk_to_master(kota, kec, name, alamat, lat, lon)
     else:
         idx = matching.index[0]
         master.loc[idx,"Latitude"] = lat
@@ -15477,9 +15513,9 @@ if (!window.L) {
   info.textContent = "Peta gagal dimuat. Periksa koneksi internet.";
 } else {
   var map = L.map("map", {preferCanvas: true, zoomAnimation: false, fadeAnimation: false, markerZoomAnimation: false});
-  L.tileLayer("https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png",
-    {maxZoom: 19, updateWhenIdle: true, keepBuffer: 1,
-     attribution: "&copy; OpenStreetMap &copy; CARTO"}).addTo(map);
+  L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+    {maxZoom: 19, updateWhenIdle: true, keepBuffer: 1, referrerPolicy: "strict-origin-when-cross-origin",
+     attribution: "&copy; OpenStreetMap"}).addTo(map);
   function link(label, url) {
     var a = document.createElement("a");
     a.textContent = label; a.href = url; a.target = "_blank"; a.rel = "noopener";
@@ -15488,7 +15524,7 @@ if (!window.L) {
   var chosen = null;
   var bounds = D.points.map(function (p) {
     var m = L.circleMarker([p.lat, p.lon], {radius: 10, color: "#fff", weight: 2,
-      fillColor: p.status === "WAJIB" ? "#dc3c32" : "#286ee6", fillOpacity: 1}).addTo(map);
+      fillColor: p.color || (p.status === "WAJIB" ? "#dc3c32" : "#286ee6"), fillOpacity: 1}).addTo(map);
     m.on("click", function () {
       if (chosen) { chosen.setStyle({color: "#fff", weight: 2}); }
       chosen = m.setStyle({color: "#111", weight: 4});
@@ -15682,63 +15718,129 @@ def render_admin_lkk_mismatch():
 
 
 def render_admin_lkk_validation():
+    """Cek pengajuan LKK baru terhadap titik sekitar, lalu setujui ke master."""
+    import streamlit.components.v1 as components
     if not st.session_state.get("admin_logged_in"):
-        st.error("Hanya Admin yang boleh memeriksa validasi LKK")
         return
-    st.markdown("### Validasi Titik Warkop/LKK")
+    flash = st.session_state.pop("lkk_new_flash", None)
+    if flash:
+        st.success(flash)
     try:
         reports = _lkk_validation_request("lkk_validation_reports", params={
-            "select": "id,lkk_id,lkk_name,kota,kecamatan,team_name,supervisor_name,gps_latitude,gps_longitude,status,reported_at,operational_point_id",
-            "status": "in.(PENDING,IN_REVIEW,NEED_EVIDENCE)", "issue_type": "eq.NEW_LKK",
-            "order": "reported_at.desc", "limit": "200"})
+            "select": "*", "issue_type": "eq.NEW_LKK",
+            "status": "in.(PENDING,IN_REVIEW,NEED_EVIDENCE,APPROVED)",
+            "order": "reported_at.desc", "limit": "500"})
+    except Exception as exc:
+        st.warning(str(exc))
+        return
+    master = load_master_lokasi_excel()
+    keys = {_lkk_master_key(a, b, c) for a, b, c in
+            zip(master["Kota"], master["Kecamatan"], master["Nama Warkop / LKK"])}
+    key_of = lambda r: _lkk_master_key(r["kota"], r["kecamatan"], r["lkk_name"])
+    # APPROVED yang sudah masuk master tidak perlu ditampilkan lagi.
+    reports = [r for r in reports if r["status"] != "APPROVED" or key_of(r) not in keys]
+    if not reports:
+        st.info("Tidak ada pengajuan yang menunggu.")
+        return
+
+    by_id = {r["id"]: r for r in reports}
+    report = by_id[st.selectbox(
+        f"Pilih pengajuan ({len(reports)})", list(by_id), key="lkk_new_pick",
+        format_func=lambda i: f"{by_id[i]['lkk_name']} | {by_id[i]['kecamatan']} | {_lkk_wib(by_id[i]['reported_at'])}")]
+    rid = report["id"]
+    note, _, alamat = _lkk_unpack_note(report.get("supervisor_note"))
+    lat, lon = float(report["gps_latitude"]), float(report["gps_longitude"])
+    st.write(f"**{report['lkk_name']}** — {alamat or '(alamat tidak tercatat)'}  \n"
+             f"{report['kecamatan']}, {report['kota']} · {report.get('supervisor_name')} "
+             f"(Team {report.get('team_name')}) · akurasi GPS ±{report.get('gps_accuracy_m') or '?'} m  \n"
+             f"{_LKK_REPORT_LABEL.get(report['status'], report['status'])}. {note}")
+
+    radius = st.selectbox("Radius cek titik sekitar (meter)", [100, 250, 500, 1000], index=1,
+                          key="lkk_new_radius")
+    norm = lambda v: " ".join(str(v or "").casefold().split())
+    proposed = norm(report["lkk_name"])
+    near, no_coord = [], 0
+    for _, row in master.iterrows():
+        p_lat = _normalize_map_coordinate(row.get("Latitude"), "latitude")
+        p_lon = _normalize_map_coordinate(row.get("Longitude"), "longitude")
+        similarity = SequenceMatcher(None, proposed, norm(row["Nama Warkop / LKK"]), autojunk=False).ratio()
+        valid = math.isfinite(p_lat) and math.isfinite(p_lon) and (p_lat, p_lon) != (0.0, 0.0)
+        distance = _lkk_distance_m(lat, lon, p_lat, p_lon) if valid else None
+        similar = similarity >= 0.8 and norm(row["Kota"]) == norm(report["kota"])
+        if not valid and norm(row["Kecamatan"]) == norm(report["kecamatan"]):
+            no_coord += 1
+        if similar or (distance is not None and distance <= radius):
+            near.append({"Nama": row["Nama Warkop / LKK"], "Alamat": row.get("Alamat Warkop / LKK"),
+                         "Kecamatan": row["Kecamatan"], "Jarak (m)": None if distance is None else round(distance),
+                         "Kemiripan nama": f"{similarity:.0%}", "lat": p_lat, "lon": p_lon, "valid": valid})
+    near.sort(key=lambda x: float("inf") if x["Jarak (m)"] is None else x["Jarak (m)"])
+
+    points = [{"nama": report["lkk_name"], "status": "BARU", "lat": lat, "lon": lon, "color": "#f59e0b"}]
+    points += [{"nama": f"{x['Nama']} ({x['Jarak (m)']} m)", "status": "MASTER", "lat": x["lat"], "lon": x["lon"]}
+               for x in near if x["valid"]]
+    for other in reports:
+        if other["id"] != rid and other["status"] != "APPROVED":
+            o_lat, o_lon = float(other["gps_latitude"]), float(other["gps_longitude"])
+            if _lkk_distance_m(lat, lon, o_lat, o_lon) <= radius:
+                points.append({"nama": other["lkk_name"], "status": "PENGAJUAN LAIN",
+                               "lat": o_lat, "lon": o_lon, "color": "#9333ea"})
+    st.caption("🟠 Pengajuan ini · 🔵 Master · 🟣 Pengajuan lain. Ketuk titik untuk melihat nama.")
+    components.html(_lkk_light_map_html(points, None), height=345)
+    if near:
+        st.dataframe(pd.DataFrame(near).drop(columns=["lat", "lon", "valid"]), hide_index=True, width="stretch")
+    else:
+        st.info(f"Tidak ada titik master dalam radius {radius} m atau bernama mirip.")
+    if no_coord:
+        st.caption(f"{no_coord} titik di kecamatan ini belum punya koordinat, jadi tidak ikut dicek jaraknya.")
+
+    exists = key_of(report) in keys
+    if exists:
+        st.error("Nama ini sudah ada di master pada kecamatan yang sama (double). Tolak pengajuan ini.")
+    admin = str(st.session_state.get("admin_name") or st.session_state.get("username") or "Admin")
+    decision = "APPROVED"
+    reason = "Disetujui setelah cek titik sekitar"
+    if report["status"] != "APPROVED":
+        options = ["REJECTED", "NEED_EVIDENCE", "IN_REVIEW"]
+        if not exists:
+            options.insert(0, "APPROVED")
+        decision = st.radio("Keputusan", options, format_func=_LKK_REPORT_LABEL.get,
+                            horizontal=True, key=f"lkk_new_dec_{rid}")
+        reason = st.text_area("Catatan Admin (wajib jika tidak disetujui)", key=f"lkk_new_note_{rid}").strip() \
+            or (reason if decision == "APPROVED" else "")
+    elif exists:
+        return
+    approve = decision == "APPROVED"
+    sure = not approve or st.checkbox("Sudah saya cek: bukan titik double / kembar", key=f"lkk_new_sure_{rid}")
+    label = "✅ Setujui & tambahkan ke master" if approve else "💾 Simpan keputusan"
+    if not st.button(label, type="primary", disabled=not sure, key=f"lkk_new_btn_{rid}"):
+        return
+    if not reason:
+        st.error("Catatan wajib diisi.")
+        return
+    try:
+        if report["status"] != "APPROVED":
+            _lkk_review_rpc(report, decision, admin, reason)
+        if approve:
+            _lkk_apply_approved_master({**report, "status": "APPROVED"}, admin)
+            status = note.rpartition("Status: ")[2].strip()
+            if status in VISIT_STATUS_OPTIONS:
+                status_map = load_warkop_visit_status_map()
+                status_map[_warkop_status_key(report["kota"], report["kecamatan"], report["lkk_name"])] = status
+                save_warkop_visit_status_map(status_map)
     except Exception as exc:
         st.error(str(exc))
         return
-    if not reports:
-        st.info("Tidak ada laporan validasi terbuka")
-        return
-    options = {f"{r['lkk_name']} | {r['kecamatan']} | {r['reported_at']} | {r['id'][:8]}": r for r in reports}
-    selected = options[st.selectbox("Pilih laporan", list(options))]
-    st.write({k: selected.get(k) for k in ("lkk_name", "kota", "kecamatan", "team_name", "supervisor_name", "gps_latitude", "gps_longitude", "status")})
-    st.caption("Persetujuan dicatat di Supabase. Perubahan master Excel memerlukan prosedur terpisah agar riwayat tidak hilang.")
-    decision = st.radio("Keputusan", ["IN_REVIEW", "NEED_EVIDENCE", "APPROVED", "REJECTED"], horizontal=True)
-    note = st.text_area("Alasan keputusan (wajib)")
-    if st.button("Simpan keputusan Admin", type="primary"):
-        if not note.strip():
-            st.error("Alasan wajib diisi")
-            return
-        if not st.session_state.get("admin_logged_in"):
-            st.error("Sesi Admin berakhir")
-            return
-        admin = str(st.session_state.get("admin_name") or st.session_state.get("username") or "Admin")
-        try:
-            _lkk_review_rpc(selected, decision, admin, note.strip())
-            st.success("Keputusan dan status titik tersimpan secara atomik di Supabase.")
-            st.rerun()
-        except Exception as exc:
-            st.error(str(exc))
-
-    st.divider()
-    st.caption("Penerapan ke master dilakukan terpisah setelah APPROVED agar kegagalan Excel dapat dipulihkan.")
-    try:
-        approved = _lkk_validation_request("lkk_validation_reports", params={
-            "select":"id,lkk_id,lkk_name,kecamatan,kota,gps_latitude,gps_longitude,status,issue_type",
-            "status":"eq.APPROVED", "issue_type":"eq.NEW_LKK", "limit":"200", "order":"reported_at.desc"})
-        if approved:
-            choices = {r["lkk_name"] + " | " + r["id"][:8]: r for r in approved}
-            approved_report = choices[st.selectbox("LKK disetujui untuk diterapkan ke master", list(choices))]
-            if st.button("Terapkan LKK disetujui ke master Excel"):
-                admin = str(st.session_state.get("admin_name") or "Admin")
-                st.success(_lkk_apply_approved_master(approved_report, admin))
-    except Exception as exc:
-        st.warning(str(exc))
+    st.session_state["lkk_new_flash"] = (
+        f"{report['lkk_name']} ditambahkan ke master." if approve else "Keputusan tersimpan.")
+    if not approve or trigger_auto_supabase_backup("Master Warkop"):
+        st.rerun()
 
 ADMIN_PAGES = {
     "Master_Akses": lambda: render_admin_access(),
     "Log_Perubahan_Jadwal": lambda: render_schedule_audit(),
     "Hari_Ini": lambda: render_admin_today_schedule(),
     "Leaderboard_SPG": lambda: render_admin_spg_leaderboard(),
-    "Pengaturan_Geotag": lambda: (render_admin_geotag(), render_admin_lkk_validation()),
+    "Pengaturan_Geotag": lambda: render_admin_geotag(),
     "Master_Nama_Team": lambda: render_admin_team_names(),
     "Master_Plat": lambda: render_admin_vehicles(),
     "Master_Team": lambda: render_admin_team_brands(),
