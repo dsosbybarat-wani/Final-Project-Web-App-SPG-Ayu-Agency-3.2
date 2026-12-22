@@ -13153,6 +13153,58 @@ def _run_app_body():
                 alamat_warkop_terpilih,
                 "(Tidak ada warkop tersisa / belum dipilih)",
             )
+            # Navigasi memakai koordinat MASTER LKK, bukan GPS perangkat saat ini.
+            # Jika titik master ambigu/tidak valid, jangan arahkan ke lokasi perkiraan.
+            if is_manual_lkk:
+                map_lat = user_lat if gps_available and manual_lkk_nama else None
+                map_lon = user_lon if gps_available and manual_lkk_nama else None
+                map_name = manual_lkk_nama
+            else:
+                map_name = str(nama_warkop_efektif or "").strip()
+                map_lat = map_lon = None
+                if map_name and not df_master_excel.empty:
+                    matches = df_master_excel.loc[
+                        df_master_excel["Nama Warkop / LKK"].astype(str).str.strip().str.casefold().eq(map_name.casefold())
+                        & df_master_excel["Kecamatan"].astype(str).str.strip().str.casefold().eq(str(kecamatan_pilihan).strip().casefold())
+                    ]
+                    if "Kota" in matches.columns:
+                        matches = matches.loc[
+                            matches["Kota"].astype(str).str.strip().str.casefold().eq(
+                                str(st.session_state.get("kota_kab", "")).strip().casefold()
+                            )
+                        ]
+                    if len(matches) == 1:
+                        master_row = matches.iloc[0]
+                        map_lat = _normalize_map_coordinate(master_row.get("Latitude"), "latitude")
+                        map_lon = _normalize_map_coordinate(master_row.get("Longitude"), "longitude")
+            if (map_name and map_lat is not None and map_lon is not None
+                    and math.isfinite(map_lat) and math.isfinite(map_lon)
+                    and (map_lat != 0 or map_lon != 0)):
+                maps_url = (
+                    "https://www.google.com/maps/search/?api=1&query="
+                    f"{map_lat:.6f},{map_lon:.6f}"
+                )
+                directions_url = (
+                    "https://www.google.com/maps/dir/?api=1&destination="
+                    f"{map_lat:.6f},{map_lon:.6f}&travelmode=driving"
+                )
+                maps_col, directions_col = st.columns(2)
+                with maps_col:
+                    st.link_button(
+                        "📍 Lihat Lokasi",
+                        url=maps_url,
+                        key="supervisi_buka_master_lkk_google_maps",
+                        use_container_width=True,
+                    )
+                with directions_col:
+                    st.link_button(
+                        "🧭 Petunjuk Arah",
+                        url=directions_url,
+                        key="supervisi_petunjuk_arah_master_lkk_google_maps",
+                        use_container_width=True,
+                    )
+            elif map_name:
+                st.caption("Koordinat master Warkop/LKK belum tersedia atau ambigu; tautan Maps tidak ditampilkan.")
         # Simpan jumlah kontak tim setelah kegiatan penjualan di titik LKK.
         st.markdown("---")
         st.markdown(f"### 👀 Dashboard Monitoring & Entry Supervisi: {st.session_state['user_spg']} (Plat Mobil: {st.session_state['plat_mobil']})")
